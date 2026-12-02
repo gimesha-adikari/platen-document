@@ -262,6 +262,17 @@ existing consumers.
 the result is validated like `apply_markup_regions()` does and must cover
 every page. Without `result=` behavior is unchanged.
 
+## Opt-in page parallelism
+
+`EngineConfiguration(max_parallel_pages=N)` (env
+`PLATEN_DOCUMENT_MAX_PARALLEL_PAGES`) lets Tesseract OCR of independent pages
+overlap. The default is 1 (serial, unchanged). The effective count never
+exceeds the global Tesseract limit (`GLOBAL_TESSERACT_CAPACITY`, default 2),
+results and progress callbacks stay in page order and equal the serial result,
+and AUTO language detection and PP-OCR pages still run serially. If Tesseract
+itself is multi-threaded, consider `OMP_THREAD_LIMIT=1` to avoid
+oversubscribing CPUs.
+
 ## Region-based markup
 
 `DocumentProcessor.apply_markup_regions()` supports typed, one-based page
