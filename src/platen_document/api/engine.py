@@ -299,8 +299,15 @@ class DocumentProcessor:
         color: tuple[float, float, float] = (1.0, 1.0, 0.0),
         cancellation_check: Callable[[], None] | None = None,
         progress_callback: Callable[[int, int], None] | None = None,
+        result: DocumentResult | None = None,
     ) -> MarkupExecutionResult:
         """Apply one OCR-aware markup operation to a local PDF.
+
+        ``result`` optionally supplies an existing canonical
+        :class:`DocumentResult` for the same PDF (validated like
+        :meth:`apply_markup_regions`; it must cover every page). OCR is then
+        skipped, the language arguments are unused and ``progress_callback``
+        is not called. Omitted, behavior is unchanged.
 
         This is a deliberately thin public wrapper around the extracted
         markup engine.  It accepts the string values used by application
@@ -323,6 +330,7 @@ class DocumentProcessor:
             cancellation_check=cancellation_check,
             progress_callback=progress_callback,
             max_raster_pixels=getattr(getattr(self, "config", None), "max_raster_pixels", None),
+            result=result,
         )
 
     def apply_markup_regions(

@@ -255,6 +255,13 @@ existing consumers.
 
 ---
 
+## Reusing an OCR result for query markup
+
+`DocumentProcessor.apply_markup()` accepts an optional `result=` (a
+`DocumentResult` from `extract_text()` for the same PDF). OCR is then skipped;
+the result is validated like `apply_markup_regions()` does and must cover
+every page. Without `result=` behavior is unchanged.
+
 ## Region-based markup
 
 `DocumentProcessor.apply_markup_regions()` supports typed, one-based page

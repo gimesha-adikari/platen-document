@@ -685,21 +685,34 @@ def apply_ocr_markup(
     cancellation_check: Callable[[], None] | None = None,
     progress_callback: Callable[[int, int], None] | None = None,
     max_raster_pixels: int | None = None,
+    result: DocumentResult | None = None,
 ) -> MarkupExecutionResult:
-    """Run canonical OCR once, resolve all matches, then annotate the PDF."""
+    """Run canonical OCR once (or reuse ``result``), resolve all matches, then annotate the PDF.
+
+    A supplied ``result`` is validated against the PDF exactly like
+    :func:`apply_region_markup` does, and must additionally cover every page
+    because the query is searched document-wide. No OCR runs in that case.
+    """
     if mode is MarkupMode.MANUAL:
         raise ValueError("MarkupMode.MANUAL is only supported by apply_markup_regions")
-    worker = OCRV2Worker(route_policy=RoutePolicy(preferred_engine="tesseract_v2", fallback_engine="tesseract_v2"), max_raster_pixels=max_raster_pixels)
-    result = worker.process_document(
-        input_path,
-        language=language,
-        language_mode=language_mode,
-        languages=languages,
-        language_usage=language_usage,
-        profile=OCRProfile.OCR_TEXT_V2,
-        cancellation_check=cancellation_check,
-        page_progress_callback=lambda done, total, _page: progress_callback(done, total) if progress_callback else None,
-    )
+    if result is not None:
+        _check(cancellation_check)
+        with fitz.open(str(input_path)) as document:
+            _validate_result_for_pdf(result, document)
+        if len(result.pages) != result.source.page_count:
+            raise ValueError("provided DocumentResult must contain every page of the input PDF")
+    else:
+        worker = OCRV2Worker(route_policy=RoutePolicy(preferred_engine="tesseract_v2", fallback_engine="tesseract_v2"), max_raster_pixels=max_raster_pixels)
+        result = worker.process_document(
+            input_path,
+            language=language,
+            language_mode=language_mode,
+            languages=languages,
+            language_usage=language_usage,
+            profile=OCRProfile.OCR_TEXT_V2,
+            cancellation_check=cancellation_check,
+            page_progress_callback=lambda done, total, _page: progress_callback(done, total) if progress_callback else None,
+        )
     failed = next((page for page in result.pages if page.status.value == "FAILED"), None)
     if failed:
         if failed.failure_code == "EngineUnavailableError":
