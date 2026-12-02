@@ -131,3 +131,24 @@ See the report accompanying this commit; ranking and parity checks are
 summarized there. Checks use `profile_baseline.py parity` (exact equality of
 all safe-metadata summaries) plus `pytest` (447 passed, 1 skipped on this
 machine).
+
+## Addendum (2026-12-03): PP-OCR measurement not possible on this machine
+
+PP-OCR (`ppocrv6_medium_v2`) was **not measured**. Checks, no installs or downloads:
+
+- Free disk on `/`: **1.2 GB of 233 GB** (100 % used); the plan limit was 10 GB free.
+- `paddleocr`/`paddlepaddle`/`paddlex` are not installed in `platen-document/.venv`,
+  `pdfnest-worker/.venv`, or any other site-packages found on the machine.
+- The model files do exist: `~/.paddlex/official_models/PP-OCRv6_medium_det` and
+  `..._rec`, 177 MB in total. Only the Python packages are missing.
+- Missing and needed: `paddlepaddle` (CPU) plus `paddleocr` and their dependencies.
+  Typically ~1 GB or more installed, which does not fit in 1.2 GB free alongside
+  the venv. Free about 10 GB on `/` first, then install into a scratch venv.
+
+Therefore the questions on model load time/memory, one vs two model loads per
+`DocumentProcessor()`, PP-OCR vs Tesseract per page, and PP-OCR hotspots remain
+open. What is known without measuring (from the Tesseract baseline above and
+the SDK code): each `OCRV2Worker` owns its own adapter and lazy `PaddleOCR`
+instance, so using both `extract_text` and `extract_document` on one processor
+would load the model twice; `max_parallel_pages` only parallelizes Tesseract
+pages, PP-OCR pages stay serial by design (not re-measured).
