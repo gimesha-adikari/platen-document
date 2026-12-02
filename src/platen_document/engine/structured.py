@@ -1253,39 +1253,34 @@ class StructuredDocumentProcessor:
         source_size = source_path.stat().st_size
         if source_size > structured_max_input_bytes():
             raise ValueError("structured OCR input exceeds the configured byte limit")
-        with fitz.open(str(source_path)) as source_document:
-            if len(source_document) == 0 or len(source_document) > structured_max_pages():
-                raise ValueError("structured OCR input exceeds the configured page limit")
-        ocr_worker = self.ocr_worker or OCRV2Worker(
-            max_raster_pixels=structured_max_raster_pixels(),
-            table_aware_ocr=self.enable_scanned_table_recognition,
-        )
-        from .routing import RoutePolicy
-        from .validation import OCRProfile
-
-        if routing_policy in {"FAST", "LANGUAGE_FALLBACK"}:
-            ocr_worker.router.policy = RoutePolicy(preferred_engine="tesseract_v2", fallback_engine="tesseract_v2")
-        with raster_policy(structured_max_raster_pixels(), cancellation_check):
-            ocr_result = ocr_worker.process_document(
-                source_path,
-                language=language,
-                language_mode=language_mode,
-                languages=languages,
-                language_usage=language_usage,
-                profile=OCRProfile.OCR_TEXT_V2,
-                cancellation_check=cancellation_check,
-                page_timeout_seconds=structured_page_timeout_seconds(),
-                page_progress_callback=None,
-            )
         with fitz.open(str(source_path)) as document:
+            if len(document) == 0 or len(document) > structured_max_pages():
+                raise ValueError("structured OCR input exceeds the configured page limit")
+            ocr_worker = self.ocr_worker or OCRV2Worker(
+                max_raster_pixels=structured_max_raster_pixels(),
+                table_aware_ocr=self.enable_scanned_table_recognition,
+            )
+            from .routing import RoutePolicy
+            from .validation import OCRProfile
+
+            if routing_policy in {"FAST", "LANGUAGE_FALLBACK"}:
+                ocr_worker.router.policy = RoutePolicy(preferred_engine="tesseract_v2", fallback_engine="tesseract_v2")
+            with raster_policy(structured_max_raster_pixels(), cancellation_check):
+                ocr_result = ocr_worker.process_document(
+                    source_path,
+                    language=language,
+                    language_mode=language_mode,
+                    languages=languages,
+                    language_usage=language_usage,
+                    profile=OCRProfile.OCR_TEXT_V2,
+                    cancellation_check=cancellation_check,
+                    page_timeout_seconds=structured_page_timeout_seconds(),
+                    page_progress_callback=None,
+                )
             base_font_size = calculate_document_base_font_size(document)
             plumber_doc = None
+            plumber_attempted = False
             try:
-                try:
-                    import pdfplumber
-                    plumber_doc = pdfplumber.open(str(source_path))
-                except Exception:
-                    plumber_doc = None
                 pages: list[StructuredPage] = []
                 all_capabilities: set[str] = {"STRUCTURED_DOCUMENT", "REGIONS"}
                 warnings: list[str] = []
@@ -1295,6 +1290,16 @@ class StructuredDocumentProcessor:
                     classification = ocr_page.content_classification.value
                     native = _native_elements(pdf_page, page_index, base_font_size)
                     tables: list[StructuredElement] = []
+                    if classification in {PageContentClassification.TEXT_NATIVE.value, PageContentClassification.MIXED.value} and not plumber_attempted:
+                        # Open pdfplumber once, and only when a page can use
+                        # its tables; pure-scan documents never parse the PDF
+                        # a second time. Failure still degrades to no tables.
+                        plumber_attempted = True
+                        try:
+                            import pdfplumber
+                            plumber_doc = pdfplumber.open(str(source_path))
+                        except Exception:
+                            plumber_doc = None
                     if plumber_doc is not None and classification in {PageContentClassification.TEXT_NATIVE.value, PageContentClassification.MIXED.value}:
                         tables = _table_elements(plumber_doc.pages[page_index], page_index)
                         table_boxes = [table.bbox for table in tables]
