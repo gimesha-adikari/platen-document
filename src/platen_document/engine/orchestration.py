@@ -88,6 +88,47 @@ class OCRV2Worker:
             raw_output={"text": native.text, "items": list(native.items)},
         )
 
+    @staticmethod
+    def _probe_batch(
+        executor: ThreadPoolExecutor,
+        batch: list,
+        probe_one: Callable,
+        cancellation_check: CancellationCheck | None,
+        cancel_event: threading.Event,
+        limit: int,
+    ) -> list:
+        """Run independent AUTO probes concurrently; results come back in ``batch`` order.
+
+        The global Tesseract semaphore still bounds real processes. A failure
+        in probe k cancels only later probes (serial order would never have
+        run them) and the earliest failing probe in order is the one raised.
+        """
+        events = [threading.Event() for _ in batch]
+
+        def run(index: int):
+            def cancel() -> None:
+                if events[index].is_set() or cancel_event.is_set():
+                    raise OCRCancellationError("OCR cancelled")
+            cancel()
+            return probe_one(batch[index], cancel)
+
+        futures = [executor.submit(run, index) for index in range(len(batch))]
+        results: list = []
+        try:
+            for index, future in enumerate(futures):
+                while not future.done():
+                    wait([future], timeout=0.05)
+                    _check(cancellation_check)
+                results.append(future.result())
+            return results
+        except BaseException:
+            for event in events:
+                event.set()
+            for future in futures:
+                future.cancel()
+            wait(futures)
+            raise
+
     def _failed_page(self, page: object, page_index: int, page_id: str, decision: object, exc: Exception) -> PageResult:
         return PageResult(page_index=page_index, page_id=page_id, geometry=page_geometry_from_pdf(page), content_classification=decision.classification if decision is not None else PageContentClassification.UNKNOWN, processing_source=PageProcessingSource.NONE, status=PageStatus.FAILED, text="", failure_code=type(exc).__name__, failure_message=str(exc))
 
@@ -294,16 +335,26 @@ class OCRV2Worker:
                                     usage=language_usage,
                                 )
 
-                                def probe(candidate: tuple[str, ...]):
+                                def probe_one(candidate: tuple[str, ...], cancel: CancellationCheck | None = None):
                                     probe_adapter = TesseractAdapter(
                                         "+".join(candidate),
                                         timeout=tess_adapter.timeout if isinstance(tess_adapter, TesseractAdapter) else 300.0,
                                         tessdata_dir=str(tess_adapter.tessdata_dir) if isinstance(tess_adapter, TesseractAdapter) and tess_adapter.tessdata_dir else None,
                                         tesseract_binary=tess_adapter.tesseract_binary if isinstance(tess_adapter, TesseractAdapter) else None,
                                     )
-                                    return probe_adapter.probe(sample, candidate)
+                                    if cancel is None:
+                                        return probe_adapter.probe(sample, candidate)
+                                    return probe_adapter.probe(sample, candidate, cancel)
 
-                                detection = detector.detect(candidates, probe)
+                                def probe(candidate: tuple[str, ...]):
+                                    return probe_one(candidate)
+
+                                probe_many = None
+                                if executor is not None:
+                                    def probe_many(batch: list[tuple[str, ...]]) -> list:
+                                        return self._probe_batch(executor, batch, probe_one, cancellation_check, cancel_event, min(workers, len(batch)))
+
+                                detection = detector.detect(candidates, probe, probe_many)
                                 if detection.policy is None:
                                     raise LanguageDetectionUncertainError(detection.reason)
                                 page_policy = detection.policy

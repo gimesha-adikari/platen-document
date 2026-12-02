@@ -464,7 +464,15 @@ class FusedLanguageDetector:
     def _script_tuple(counts: Mapping[str, int]) -> tuple[str, ...]:
         return tuple(sorted(script for script, count in counts.items() if count > 0 and script != "OTHER"))
 
-    def detect(self, candidates: Iterable[str], probe: Probe) -> LanguageDetection:
+    def detect(
+        self,
+        candidates: Iterable[str],
+        probe: Probe,
+        probe_many: Callable[[list[tuple[str, ...]]], list[LanguageProbe]] | None = None,
+    ) -> LanguageDetection:
+        """``probe_many`` optionally evaluates the independent initial single-language
+        probes together; it must return results in the order given (and raise the
+        error the serial order would raise first). Decisions are unchanged."""
         ranker = LanguageCandidateRanker(self.usage)
         canonical = tuple(sorted({str(value).lower() for value in candidates if str(value).strip()}))
         ranked = ranker.rank(canonical)
@@ -481,8 +489,14 @@ class FusedLanguageDetector:
             score, counts, expected_count = _probe_score(result, candidate)
             scored[candidate] = (score, result, counts, expected_count)
 
-        for candidate in singles[: self.initial_probes]:
-            evaluate(candidate)
+        initial = singles[: self.initial_probes]
+        if probe_many is not None and len(initial) > 1:
+            for candidate, result in zip(initial, probe_many(list(initial))):
+                score, counts, expected_count = _probe_score(result, candidate)
+                scored[candidate] = (score, result, counts, expected_count)
+        else:
+            for candidate in initial:
+                evaluate(candidate)
 
         single_rows: list[tuple[float, tuple[str, ...], LanguageProbe, dict[str, int], int, int]] = []
         for candidate, (score, result, counts, expected_count) in scored.items():

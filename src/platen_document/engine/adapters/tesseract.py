@@ -164,7 +164,10 @@ class TesseractAdapter(EngineAdapter):
     def readiness(self) -> bool:
         return self._ready and self.availability().available
 
-    def probe(self, image: Image.Image, languages: tuple[str, ...]) -> LanguageProbe:
+    def probe(
+        self, image: Image.Image, languages: tuple[str, ...],
+        cancellation_check: Callable[[], None] | None = None,
+    ) -> LanguageProbe:
         """Run one bounded text-only probe used by the shared AUTO detector."""
         expression = "+".join(languages)
         with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as image_file:
@@ -176,8 +179,16 @@ class TesseractAdapter(EngineAdapter):
             if data_dir:
                 env["TESSDATA_PREFIX"] = str(data_dir)
             command = [self.tesseract_binary, image_path, "stdout", "-l", expression, "--psm", "6", "tsv"]
-            with acquire_tesseract_capacity(timeout=self.timeout):
-                completed = run_hardened_subprocess(command, timeout=self.timeout, env=env)
+            if cancellation_check is not None:
+                # Opt-in parallel probing: capacity waits and the running
+                # subprocess are interruptible (the serial call is unchanged).
+                with acquire_tesseract_capacity(cancellation_check, timeout=self.timeout):
+                    completed = run_hardened_subprocess(
+                        command, timeout=self.timeout, env=env, cancellation_check=cancellation_check,
+                    )
+            else:
+                with acquire_tesseract_capacity(timeout=self.timeout):
+                    completed = run_hardened_subprocess(command, timeout=self.timeout, env=env)
             if completed.returncode != 0:
                 return LanguageProbe(languages, "", -1.0)
             rows = list(csv.DictReader(io.StringIO(completed.stdout), delimiter="\t"))
