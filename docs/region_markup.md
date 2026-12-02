@@ -143,5 +143,6 @@ Password-protected PDFs use the same controlled password failure as
 password authentication failed")`.
 
 The existing query-based `DocumentProcessor.apply_markup` remains available
-and unchanged. `MarkupMode.MANUAL` is meaningful only for
+and unchanged by default; it also takes an optional `result=` (a
+`DocumentResult` covering every page, validated as above) to skip OCR. `MarkupMode.MANUAL` is meaningful only for
 `apply_markup_regions`.

@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import threading
 import time
 import uuid
 import os
-from dataclasses import replace
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
 import pymupdf as fitz
 
+from ._compat import GLOBAL_TESSERACT_CAPACITY
 from .adapters import EngineAdapter, PPOCRv6MediumAdapter, TesseractAdapter
 from .contracts import (
     DocumentResult,
@@ -55,7 +59,13 @@ class OCRV2Worker:
         route_policy: RoutePolicy | None = None,
         max_raster_pixels: int | None = None,
         table_aware_ocr: bool = False,
+        max_parallel_pages: int = 1,
     ) -> None:
+        if isinstance(max_parallel_pages, bool) or not isinstance(max_parallel_pages, int) or max_parallel_pages < 1:
+            raise ConfigurationError("max_parallel_pages must be a positive integer")
+        # Opt-in: Tesseract recognition of independent pages may overlap, never
+        # beyond the global Tesseract concurrency limit. 1 keeps the serial path.
+        self.max_parallel_pages = max_parallel_pages
         self.adapters = dict(adapters or {
             "tesseract_v2": TesseractAdapter("eng", table_aware_ocr=table_aware_ocr),
             "ppocrv6_medium_v2": PPOCRv6MediumAdapter(),
@@ -77,6 +87,95 @@ class OCRV2Worker:
             provenance=Provenance("pymupdf_native_extractor", source="pymupdf-native"),
             raw_output={"text": native.text, "items": list(native.items)},
         )
+
+    @staticmethod
+    def _probe_batch(
+        executor: ThreadPoolExecutor,
+        batch: list,
+        probe_one: Callable,
+        cancellation_check: CancellationCheck | None,
+        cancel_event: threading.Event,
+        limit: int,
+    ) -> list:
+        """Run independent AUTO probes concurrently; results come back in ``batch`` order.
+
+        The global Tesseract semaphore still bounds real processes. A failure
+        in probe k cancels only later probes (serial order would never have
+        run them) and the earliest failing probe in order is the one raised.
+        """
+        events = [threading.Event() for _ in batch]
+
+        def run(index: int):
+            def cancel() -> None:
+                if events[index].is_set() or cancel_event.is_set():
+                    raise OCRCancellationError("OCR cancelled")
+            cancel()
+            return probe_one(batch[index], cancel)
+
+        futures = [executor.submit(run, index) for index in range(len(batch))]
+        results: list = []
+        try:
+            for index, future in enumerate(futures):
+                while not future.done():
+                    wait([future], timeout=0.05)
+                    _check(cancellation_check)
+                results.append(future.result())
+            return results
+        except BaseException:
+            for event in events:
+                event.set()
+            for future in futures:
+                future.cancel()
+            wait(futures)
+            raise
+
+    def _failed_page(self, page: object, page_index: int, page_id: str, decision: object, exc: Exception) -> PageResult:
+        return PageResult(page_index=page_index, page_id=page_id, geometry=page_geometry_from_pdf(page), content_classification=decision.classification if decision is not None else PageContentClassification.UNKNOWN, processing_source=PageProcessingSource.NONE, status=PageStatus.FAILED, text="", failure_code=type(exc).__name__, failure_message=str(exc))
+
+    def _ocr_page(
+        self,
+        adapter: TesseractAdapter,
+        page_id: str,
+        raster: object,
+        page_index: int,
+        decision: object,
+        policy: OCRLanguagePolicy,
+        profile: OCRProfile,
+        started: float,
+        page_timeout_seconds: float | None,
+        cancel: CancellationCheck,
+    ) -> tuple:
+        """Worker-thread body: Tesseract recognition + normalization of one page.
+
+        Touches no PyMuPDF object. Returns ``(page_result, provenance, error)``
+        with the same ordering of provenance/timeout/validation as the serial path.
+        """
+        cancel()
+        output = adapter.recognize_page_interruptible(page_id, raster, cancel)
+        normalized = normalize_page_output(
+            output,
+            page_index=page_index,
+            geometry=raster.geometry,
+            classification=decision.classification,
+            processing_source=PageProcessingSource.OCR_RECOGNITION,
+            language=LanguageMetadata(
+                policy.languages,
+                policy.languages,
+                LanguageDecisionStatus.REQUESTED.value,
+                (),
+                "NOT_DETECTED",
+                policy.mode.value,
+                None,
+                None,
+            ),
+        )
+        prov = output.provenance if output.provenance else None
+        try:
+            if page_timeout_seconds is not None and time.monotonic() - started > page_timeout_seconds:
+                raise OCRTimeoutError(f"page {page_index} exceeded {page_timeout_seconds}s")
+            return replace(normalized, validation=validate_document_placeholder(normalized, profile)), prov, None
+        except Exception as exc:
+            return None, prov, exc
 
     def process_document(
         self,
@@ -126,136 +225,234 @@ class OCRV2Worker:
                 selected_page_indices = tuple(range(len(document)))
             else:
                 selected_page_indices = tuple(index for index in requested_page_indices if index < len(document))
-            for page_index in selected_page_indices:
-                page = document[page_index]
-                _check(cancellation_check)
-                started = time.monotonic()
-                page_id = f"page-{page_index}"
-                emit("PAGE_START", page_index=page_index, page_id=page_id)
-                candidate = None
-                decision = None
-                page_result: PageResult
+            workers = min(self.max_parallel_pages, GLOBAL_TESSERACT_CAPACITY)
+            executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="platen-ocr") if workers > 1 else None
+            cancel_event = threading.Event()
+            slots: deque[_PageSlot] = deque()
+
+            def worker_cancel() -> None:
+                if cancel_event.is_set():
+                    raise OCRCancellationError("OCR cancelled")
+
+            def finish(slot: "_PageSlot") -> None:
+                """Settle one page in page order. Main thread only."""
                 try:
-                    candidate = self.native_extractor.extract(page, page_index)
-                    decision = self.native_validator.validate(candidate)
-                    if self.router.policy.allow_native and (
-                        decision.decision == NativeDecision.TRUST_NATIVE
-                        or decision.classification.value in {"BLANK", "NEAR_BLANK"}
-                        and not candidate.text.strip()
-                    ):
-                        output = self._native_output(candidate)
-                        geometry = page_geometry_from_pdf(page)
-                        normalized = normalize_page_output(output, page_index=page_index, geometry=geometry, classification=decision.classification, processing_source=PageProcessingSource.NATIVE_EXTRACTION, language=LanguageMetadata(policy.languages, (), "REQUESTED", (), "NOT_DETECTED", policy.mode.value))
-                    else:
-                        route = self.router.plan(decision, profile)
-                        with raster_policy(self.max_raster_pixels, cancellation_check):
-                            raster = self.raster_preparer.prepare(page)
-                        _check(cancellation_check)
-                        if self.max_raster_pixels is not None and raster.image.width * raster.image.height > self.max_raster_pixels:
-                            raise RasterAdmissionError(
-                                f"page raster pixel count {raster.image.width * raster.image.height} "
-                                f"exceeds configured structured OCR limit {self.max_raster_pixels}"
-                            )
-                        emit("RASTER_READY", page_index=page_index, width=raster.image.width, height=raster.image.height)
-                        page_policy = policy
-                        detection = None
-                        if policy.mode is OCRLanguageMode.AUTO:
-                            from .language_catalog import get_installed_tesseract_languages
-
-                            installed = tuple(code for code in get_installed_tesseract_languages() if code in {"eng", "sin", "tam"})
-                            candidates = policy.languages or installed or ("eng",)
-                            sample = _language_detection_sample(raster.image)
-                            detector = FusedLanguageDetector(
-                                initial_probes=int(os.environ.get("OCR_AUTO_INITIAL_PROBES", "3")),
-                                normal_max_probes=int(os.environ.get("OCR_MAX_AUTO_PROBES", "5")),
-                                expanded_max_probes=int(os.environ.get("OCR_AUTO_EXPANDED_MAX_PROBES", "7")),
-                                min_confidence=float(os.environ.get("OCR_AUTO_MIN_CONFIDENCE", "45")),
-                                usage=language_usage,
-                            )
-
-                            def probe(candidate: tuple[str, ...]):
-                                probe_adapter = TesseractAdapter(
-                                    "+".join(candidate),
-                                    timeout=tess_adapter.timeout if isinstance(tess_adapter, TesseractAdapter) else 300.0,
-                                    tessdata_dir=str(tess_adapter.tessdata_dir) if isinstance(tess_adapter, TesseractAdapter) and tess_adapter.tessdata_dir else None,
-                                    tesseract_binary=tess_adapter.tesseract_binary if isinstance(tess_adapter, TesseractAdapter) else None,
-                                )
-                                return probe_adapter.probe(sample, candidate)
-
-                            detection = detector.detect(candidates, probe)
-                            if detection.policy is None:
-                                raise LanguageDetectionUncertainError(detection.reason)
-                            page_policy = detection.policy
-                        if isinstance(self.adapters.get("tesseract_v2"), TesseractAdapter) and page_policy.mode is OCRLanguageMode.EXPLICIT:
-                            base_adapter = self.adapters["tesseract_v2"]
-                            if isinstance(base_adapter, TesseractAdapter) and base_adapter.languages != page_policy.engine_expression:
-                                self.adapters["tesseract_v2"] = TesseractAdapter(
-                                    page_policy.engine_expression,
-                                    timeout=base_adapter.timeout,
-                                    tessdata_dir=str(base_adapter.tessdata_dir) if base_adapter.tessdata_dir else None,
-                                    tesseract_binary=base_adapter.tesseract_binary,
-                                    table_aware_ocr=base_adapter.table_aware_ocr,
-                                )
-                        if policy.mode is OCRLanguageMode.AUTO and route.engine_id != "tesseract_v2":
-                            # AUTO detection is a bounded Tesseract probe today;
-                            # do not silently pass an unresolved policy to a
-                            # different engine that cannot report its choice.
-                            route = replace(route, engine_id="tesseract_v2")
-                        adapter = self.adapters[route.engine_id or ""]
-                        if not adapter.readiness():
-                            adapter.initialize()
-                        if not adapter.readiness():
-                            raise RuntimeError(f"adapter {route.engine_id} did not reach readiness")
-                        if detection and detection.primary_languages and isinstance(adapter, TesseractAdapter):
-                            output = adapter.recognize_page_with_minority(
-                                page_id, raster, detection.primary_languages,
-                                cancellation_check=cancellation_check,
-                                deadline=started + page_timeout_seconds if page_timeout_seconds is not None else None,
-                            )
-                        else:
-                            output = adapter.recognize_page(page_id, raster)
-                        geometry = raster.geometry
-                        normalized = normalize_page_output(
-                            output,
-                            page_index=page_index,
-                            geometry=geometry,
-                            classification=decision.classification,
-                            processing_source=PageProcessingSource.OCR_RECOGNITION,
-                            language=LanguageMetadata(
-                                policy.languages,
-                                page_policy.languages,
-                                detection.status.value if detection else LanguageDecisionStatus.REQUESTED.value,
-                                detection.scripts if detection else (),
-                                "DETECTED" if detection else "NOT_DETECTED",
-                                policy.mode.value,
-                                detection.confidence if detection else None,
-                                detection.reason if detection else None,
-                            ),
-                        )
-                        if output.provenance:
-                            provenance.append(output.provenance)
-                    if page_timeout_seconds is not None and time.monotonic() - started > page_timeout_seconds:
-                        raise OCRTimeoutError(f"page {page_index} exceeded {page_timeout_seconds}s")
-                    checked = replace(normalized, validation=validate_document_placeholder(normalized, profile))
+                    checked, prov, exc = slot.future.result() if slot.future is not None else slot.outcome
+                    if prov:
+                        provenance.append(prov)
+                    if exc is not None:
+                        raise exc
                     pages.append(checked)
                     page_result = checked
-                    emit("PAGE_COMMIT_DONE", page_index=page_index, elapsed_seconds=time.monotonic() - started)
+                    emit("PAGE_COMMIT_DONE", page_index=slot.page_index, elapsed_seconds=time.monotonic() - slot.started)
                 except (RasterAdmissionError, ConfigurationError, OCRCancellationError):
                     raise
                 except Exception as exc:
-                    # Preserve the worker's existing cooperative cancellation
-                    # exception instead of turning a client disconnect into
-                    # an ordinary failed page.
                     if exc.__class__.__name__ == "JobCancelledException":
                         raise
-                    emit("PAGE_FAILED", page_index=page_index, error=type(exc).__name__, message=str(exc))
-                    page_result = PageResult(page_index=page_index, page_id=page_id, geometry=page_geometry_from_pdf(page), content_classification=decision.classification if decision is not None else PageContentClassification.UNKNOWN, processing_source=PageProcessingSource.NONE, status=PageStatus.FAILED, text="", failure_code=type(exc).__name__, failure_message=str(exc))
+                    emit("PAGE_FAILED", page_index=slot.page_index, error=type(exc).__name__, message=str(exc))
+                    page_result = self._failed_page(slot.page, slot.page_index, slot.page_id, slot.decision, exc)
                     pages.append(page_result)
                 if page_progress_callback is not None:
                     page_progress_callback(len(pages), len(selected_page_indices), page_result)
+
+            def drain(*, block: bool) -> None:
+                while slots and (block or slots[0].future is None or slots[0].future.done()):
+                    head = slots[0]
+                    while head.future is not None and not head.future.done():
+                        wait([head.future], timeout=0.05)
+                        _check(cancellation_check)
+                    finish(slots.popleft())
+
+            def throttle() -> None:
+                """Keep at most ``workers`` OCR rasters in flight before rendering another."""
+                while True:
+                    running = [item.future for item in slots if item.future is not None and not item.future.done()]
+                    if len(running) < workers:
+                        return
+                    wait(running, timeout=0.05, return_when=FIRST_COMPLETED)
+                    _check(cancellation_check)
+                    drain(block=False)
+
+            try:
+                for page_index in selected_page_indices:
+                    page = document[page_index]
+                    _check(cancellation_check)
+                    started = time.monotonic()
+                    page_id = f"page-{page_index}"
+                    emit("PAGE_START", page_index=page_index, page_id=page_id)
+                    candidate = None
+                    decision = None
+                    future: Future | None = None
+                    prov: Provenance | None = None
+                    outcome: tuple | None = None
+                    try:
+                        candidate = self.native_extractor.extract(page, page_index)
+                        decision = self.native_validator.validate(candidate)
+                        if self.router.policy.allow_native and (
+                            decision.decision == NativeDecision.TRUST_NATIVE
+                            or decision.classification.value in {"BLANK", "NEAR_BLANK"}
+                            and not candidate.text.strip()
+                        ):
+                            output = self._native_output(candidate)
+                            geometry = page_geometry_from_pdf(page)
+                            normalized = normalize_page_output(output, page_index=page_index, geometry=geometry, classification=decision.classification, processing_source=PageProcessingSource.NATIVE_EXTRACTION, language=LanguageMetadata(policy.languages, (), "REQUESTED", (), "NOT_DETECTED", policy.mode.value))
+                        else:
+                            route = self.router.plan(decision, profile)
+                            parallel_page = (
+                                executor is not None
+                                and policy.mode is not OCRLanguageMode.AUTO
+                                and route.engine_id == "tesseract_v2"
+                                and isinstance(self.adapters.get("tesseract_v2"), TesseractAdapter)
+                            )
+                            if executor is not None:
+                                if parallel_page:
+                                    throttle()
+                                else:
+                                    drain(block=True)
+                            with raster_policy(self.max_raster_pixels, cancellation_check):
+                                raster = self.raster_preparer.prepare(page)
+                            _check(cancellation_check)
+                            if self.max_raster_pixels is not None and raster.image.width * raster.image.height > self.max_raster_pixels:
+                                raise RasterAdmissionError(
+                                    f"page raster pixel count {raster.image.width * raster.image.height} "
+                                    f"exceeds configured structured OCR limit {self.max_raster_pixels}"
+                                )
+                            emit("RASTER_READY", page_index=page_index, width=raster.image.width, height=raster.image.height)
+                            page_policy = policy
+                            detection = None
+                            if policy.mode is OCRLanguageMode.AUTO:
+                                from .language_catalog import get_installed_tesseract_languages
+
+                                installed = tuple(code for code in get_installed_tesseract_languages() if code in {"eng", "sin", "tam"})
+                                candidates = policy.languages or installed or ("eng",)
+                                sample = _language_detection_sample(raster.image)
+                                detector = FusedLanguageDetector(
+                                    initial_probes=int(os.environ.get("OCR_AUTO_INITIAL_PROBES", "3")),
+                                    normal_max_probes=int(os.environ.get("OCR_MAX_AUTO_PROBES", "5")),
+                                    expanded_max_probes=int(os.environ.get("OCR_AUTO_EXPANDED_MAX_PROBES", "7")),
+                                    min_confidence=float(os.environ.get("OCR_AUTO_MIN_CONFIDENCE", "45")),
+                                    usage=language_usage,
+                                )
+
+                                def probe_one(candidate: tuple[str, ...], cancel: CancellationCheck | None = None):
+                                    probe_adapter = TesseractAdapter(
+                                        "+".join(candidate),
+                                        timeout=tess_adapter.timeout if isinstance(tess_adapter, TesseractAdapter) else 300.0,
+                                        tessdata_dir=str(tess_adapter.tessdata_dir) if isinstance(tess_adapter, TesseractAdapter) and tess_adapter.tessdata_dir else None,
+                                        tesseract_binary=tess_adapter.tesseract_binary if isinstance(tess_adapter, TesseractAdapter) else None,
+                                    )
+                                    if cancel is None:
+                                        return probe_adapter.probe(sample, candidate)
+                                    return probe_adapter.probe(sample, candidate, cancel)
+
+                                def probe(candidate: tuple[str, ...]):
+                                    return probe_one(candidate)
+
+                                probe_many = None
+                                if executor is not None:
+                                    def probe_many(batch: list[tuple[str, ...]]) -> list:
+                                        return self._probe_batch(executor, batch, probe_one, cancellation_check, cancel_event, min(workers, len(batch)))
+
+                                detection = detector.detect(candidates, probe, probe_many)
+                                if detection.policy is None:
+                                    raise LanguageDetectionUncertainError(detection.reason)
+                                page_policy = detection.policy
+                            if isinstance(self.adapters.get("tesseract_v2"), TesseractAdapter) and page_policy.mode is OCRLanguageMode.EXPLICIT:
+                                base_adapter = self.adapters["tesseract_v2"]
+                                if isinstance(base_adapter, TesseractAdapter) and base_adapter.languages != page_policy.engine_expression:
+                                    self.adapters["tesseract_v2"] = TesseractAdapter(
+                                        page_policy.engine_expression,
+                                        timeout=base_adapter.timeout,
+                                        tessdata_dir=str(base_adapter.tessdata_dir) if base_adapter.tessdata_dir else None,
+                                        tesseract_binary=base_adapter.tesseract_binary,
+                                        table_aware_ocr=base_adapter.table_aware_ocr,
+                                    )
+                            if policy.mode is OCRLanguageMode.AUTO and route.engine_id != "tesseract_v2":
+                                # AUTO detection is a bounded Tesseract probe today;
+                                # do not silently pass an unresolved policy to a
+                                # different engine that cannot report its choice.
+                                route = replace(route, engine_id="tesseract_v2")
+                            adapter = self.adapters[route.engine_id or ""]
+                            if not adapter.readiness():
+                                adapter.initialize()
+                            if not adapter.readiness():
+                                raise RuntimeError(f"adapter {route.engine_id} did not reach readiness")
+                            if parallel_page and isinstance(adapter, TesseractAdapter):
+                                future = executor.submit(
+                                    self._ocr_page, adapter, page_id, raster, page_index, decision, policy,
+                                    profile, started, page_timeout_seconds, worker_cancel,
+                                )
+                            elif detection and detection.primary_languages and isinstance(adapter, TesseractAdapter):
+                                output = adapter.recognize_page_with_minority(
+                                    page_id, raster, detection.primary_languages,
+                                    cancellation_check=cancellation_check,
+                                    deadline=started + page_timeout_seconds if page_timeout_seconds is not None else None,
+                                )
+                            else:
+                                output = adapter.recognize_page(page_id, raster)
+                            if future is None:
+                                geometry = raster.geometry
+                                normalized = normalize_page_output(
+                                    output,
+                                    page_index=page_index,
+                                    geometry=geometry,
+                                    classification=decision.classification,
+                                    processing_source=PageProcessingSource.OCR_RECOGNITION,
+                                    language=LanguageMetadata(
+                                        policy.languages,
+                                        page_policy.languages,
+                                        detection.status.value if detection else LanguageDecisionStatus.REQUESTED.value,
+                                        detection.scripts if detection else (),
+                                        "DETECTED" if detection else "NOT_DETECTED",
+                                        policy.mode.value,
+                                        detection.confidence if detection else None,
+                                        detection.reason if detection else None,
+                                    ),
+                                )
+                                if output.provenance:
+                                    prov = output.provenance
+                        if future is None:
+                            try:
+                                if page_timeout_seconds is not None and time.monotonic() - started > page_timeout_seconds:
+                                    raise OCRTimeoutError(f"page {page_index} exceeded {page_timeout_seconds}s")
+                                outcome = (replace(normalized, validation=validate_document_placeholder(normalized, profile)), prov, None)
+                            except Exception as exc:
+                                outcome = (None, prov, exc)
+                    except (RasterAdmissionError, ConfigurationError):
+                        # Document-fatal: an earlier page's fatal error (page order) wins.
+                        drain(block=True)
+                        raise
+                    except OCRCancellationError:
+                        raise
+                    except Exception as exc:
+                        # Preserve the worker's existing cooperative cancellation
+                        # exception instead of turning a client disconnect into
+                        # an ordinary failed page.
+                        if exc.__class__.__name__ == "JobCancelledException":
+                            raise
+                        outcome = (None, None, exc)
+                    slots.append(_PageSlot(page, page_index, page_id, decision, started, future, outcome))
+                    drain(block=False)
+                drain(block=True)
+            finally:
+                cancel_event.set()
+                if executor is not None:
+                    executor.shutdown(wait=True, cancel_futures=True)
         capabilities = frozenset(capability for page in pages for capability in page.capabilities)
         result = DocumentResult(schema_version="ocr_v2.1", result_id=str(uuid.uuid4()), source=source, pages=tuple(pages), capabilities=capabilities, provenance=tuple({item.producer_id: item for item in provenance}.values()))
         return validate_document(result, profile) if requested_page_indices is None else result
+
+
+@dataclass
+class _PageSlot:
+    page: object
+    page_index: int
+    page_id: str
+    decision: object
+    started: float
+    future: "Future | None"
+    outcome: "tuple | None"
 
 
 def validate_document_placeholder(page: PageResult, profile: OCRProfile):

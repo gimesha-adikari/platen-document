@@ -55,8 +55,16 @@ class EngineConfiguration:
     max_raster_pixels: int | None = None
     structured_max_raster_pixels: int | None = None
     enable_scanned_table_recognition: bool = False
+    # Opt-in: OCR up to this many independent pages concurrently (Tesseract
+    # subprocess work only; PyMuPDF access stays on one thread, results stay in
+    # page order). The effective count never exceeds the global Tesseract
+    # concurrency limit (GLOBAL_TESSERACT_CAPACITY in engine/_compat.py,
+    # default 2). 1 (default) is the serial path.
+    max_parallel_pages: int = 1
 
     def __post_init__(self) -> None:
+        if isinstance(self.max_parallel_pages, bool) or not isinstance(self.max_parallel_pages, int) or self.max_parallel_pages < 1:
+            raise ValueError("max_parallel_pages must be a positive integer")
         validate_raster_dpi(self.raster_dpi)
         effective_raster_limit(self.max_raster_pixels, self.structured_max_raster_pixels)
         object.__setattr__(
@@ -72,6 +80,11 @@ class EngineConfiguration:
         dpi = raster_env_int("PLATEN_DOCUMENT_RASTER_DPI", 200)
         max_pixels = raster_env_int("PLATEN_DOCUMENT_MAX_RASTER_PIXELS")
         structured_pixels = raster_env_int("PLATEN_DOCUMENT_STRUCTURED_MAX_RASTER_PIXELS")
+        parallel_raw = os.getenv("PLATEN_DOCUMENT_MAX_PARALLEL_PAGES")
+        try:
+            parallel = int(parallel_raw) if parallel_raw is not None else 1
+        except ValueError as exc:
+            raise ValueError("PLATEN_DOCUMENT_MAX_PARALLEL_PAGES must be a positive integer") from exc
         return cls(
             tesseract_binary=os.getenv("TESSERACT_BINARY") or None,
             tessdata_dir=os.getenv("TESSDATA_PREFIX") or None,
@@ -79,6 +92,7 @@ class EngineConfiguration:
             raster_dpi=dpi,
             max_raster_pixels=max_pixels,
             structured_max_raster_pixels=structured_pixels,
+            max_parallel_pages=parallel,
         )
 
 
@@ -152,6 +166,7 @@ class DocumentProcessor:
             route_policy=_route_policy(routing_policy),
             max_raster_pixels=max_raster_pixels,
             table_aware_ocr=table_aware_ocr,
+            max_parallel_pages=self.config.max_parallel_pages,
         )
 
     def extract_text(
@@ -299,8 +314,15 @@ class DocumentProcessor:
         color: tuple[float, float, float] = (1.0, 1.0, 0.0),
         cancellation_check: Callable[[], None] | None = None,
         progress_callback: Callable[[int, int], None] | None = None,
+        result: DocumentResult | None = None,
     ) -> MarkupExecutionResult:
         """Apply one OCR-aware markup operation to a local PDF.
+
+        ``result`` optionally supplies an existing canonical
+        :class:`DocumentResult` for the same PDF (validated like
+        :meth:`apply_markup_regions`; it must cover every page). OCR is then
+        skipped, the language arguments are unused and ``progress_callback``
+        is not called. Omitted, behavior is unchanged.
 
         This is a deliberately thin public wrapper around the extracted
         markup engine.  It accepts the string values used by application
@@ -323,6 +345,7 @@ class DocumentProcessor:
             cancellation_check=cancellation_check,
             progress_callback=progress_callback,
             max_raster_pixels=getattr(getattr(self, "config", None), "max_raster_pixels", None),
+            result=result,
         )
 
     def apply_markup_regions(

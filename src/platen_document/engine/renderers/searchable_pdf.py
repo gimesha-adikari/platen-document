@@ -17,8 +17,12 @@ from ..validation import OCRProfile, require_profile
 from .validation import validate_searchable_pdf_artifact
 
 
-def _font_file_for_text(text: str) -> str | None:
-    """Return an installed script font when one is available; never download."""
+def _font_file_for_text(text: str, cache: dict[str, str | None] | None = None) -> str | None:
+    """Return an installed script font when one is available; never download.
+
+    ``cache`` is an optional per-render memo keyed by the exact fontconfig
+    pattern, so identical lookups are resolved once per render call.
+    """
     import shutil
     import subprocess
 
@@ -34,10 +38,15 @@ def _font_file_for_text(text: str) -> str | None:
         return None
     try:
         pattern = language if language.startswith(":charset=") else f":lang={language}"
+        if cache is not None and pattern in cache:
+            return cache[pattern]
         path = subprocess.check_output(["fc-match", "-f", "%{file}", pattern], text=True, timeout=2).strip()
     except (OSError, subprocess.SubprocessError):
         return None
-    return path if path and Path(path).is_file() else None
+    resolved = path if path and Path(path).is_file() else None
+    if cache is not None:
+        cache[pattern] = resolved
+    return resolved
 
 
 class SearchablePdfRenderer:
@@ -93,6 +102,7 @@ class SearchablePdfRenderer:
                     substage="PDF_RENDER_SOURCE_SETUP",
                     reason_code="PAGE_COUNT_MISMATCH",
                 )
+            font_cache: dict[str, str | None] = {}
             for page_result, page in zip(checked.pages, document):
                 emit_searchable_diagnostic(
                     event="RENDER_CHECK",
@@ -106,7 +116,7 @@ class SearchablePdfRenderer:
                     try:
                         # render_mode=3 is invisible text. The position is derived
                         # from the canonical token box; no coordinates are invented.
-                        font_file = _font_file_for_text(token.text)
+                        font_file = _font_file_for_text(token.text, font_cache)
                         kwargs = {"fontname": "helv"}
                         if font_file:
                             # PyMuPDF keeps embedded fonts by alias. Distinct

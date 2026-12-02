@@ -292,6 +292,24 @@ class PreparedRaster:
     dpi: int
 
 
+def _image_from_rgb_pixmap(pixmap: Any) -> Image.Image | None:
+    """Copy an unpadded 8-bit RGB pixmap straight into PIL.
+
+    Pixel-identical to PNG-encoding then decoding the pixmap (both lossless),
+    without the intermediate encode/decode. Returns ``None`` for any other
+    layout so the caller keeps the original PNG round trip.
+    """
+    try:
+        if (
+            pixmap.n == 3 and not pixmap.alpha and pixmap.stride == pixmap.width * 3
+            and pixmap.colorspace is not None and pixmap.colorspace.name == "DeviceRGB"
+        ):
+            return Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
+    except (AttributeError, ValueError):
+        pass
+    return None
+
+
 class RasterPreparer:
     """Render a PDF page and normalize EXIF orientation before OCR."""
 
@@ -309,11 +327,14 @@ class RasterPreparer:
     def prepare(self, page: Any) -> PreparedRaster:
         pixmap = render_page_pixmap(page, dpi=self.dpi, max_raster_pixels=self.max_raster_pixels)
         try:
-            raw = pixmap.tobytes("png")
+            image = _image_from_rgb_pixmap(pixmap)
+            if image is None:
+                raw = pixmap.tobytes("png")
         finally:
             del pixmap
-        with Image.open(io.BytesIO(raw)) as loaded:
-            image = ImageOps.exif_transpose(loaded).convert("RGB")
+        if image is None:
+            with Image.open(io.BytesIO(raw)) as loaded:
+                image = ImageOps.exif_transpose(loaded).convert("RGB")
         encoded = io.BytesIO()
         if self.dpi_metadata_policy is RasterDpiMetadataPolicy.EMBED_DPI:
             image.save(encoded, format="PNG", dpi=(self.dpi, self.dpi))

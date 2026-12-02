@@ -164,7 +164,10 @@ class TesseractAdapter(EngineAdapter):
     def readiness(self) -> bool:
         return self._ready and self.availability().available
 
-    def probe(self, image: Image.Image, languages: tuple[str, ...]) -> LanguageProbe:
+    def probe(
+        self, image: Image.Image, languages: tuple[str, ...],
+        cancellation_check: Callable[[], None] | None = None,
+    ) -> LanguageProbe:
         """Run one bounded text-only probe used by the shared AUTO detector."""
         expression = "+".join(languages)
         with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as image_file:
@@ -176,8 +179,16 @@ class TesseractAdapter(EngineAdapter):
             if data_dir:
                 env["TESSDATA_PREFIX"] = str(data_dir)
             command = [self.tesseract_binary, image_path, "stdout", "-l", expression, "--psm", "6", "tsv"]
-            with acquire_tesseract_capacity(timeout=self.timeout):
-                completed = run_hardened_subprocess(command, timeout=self.timeout, env=env)
+            if cancellation_check is not None:
+                # Opt-in parallel probing: capacity waits and the running
+                # subprocess are interruptible (the serial call is unchanged).
+                with acquire_tesseract_capacity(cancellation_check, timeout=self.timeout):
+                    completed = run_hardened_subprocess(
+                        command, timeout=self.timeout, env=env, cancellation_check=cancellation_check,
+                    )
+            else:
+                with acquire_tesseract_capacity(timeout=self.timeout):
+                    completed = run_hardened_subprocess(command, timeout=self.timeout, env=env)
             if completed.returncode != 0:
                 return LanguageProbe(languages, "", -1.0)
             rows = list(csv.DictReader(io.StringIO(completed.stdout), delimiter="\t"))
@@ -220,6 +231,14 @@ class TesseractAdapter(EngineAdapter):
     def recognize_page(self, page_id: str, raster: PreparedRaster) -> UnnormalizedPageOutput:
         return self._recognize_page(page_id, raster)
 
+    def recognize_page_interruptible(
+        self, page_id: str, raster: PreparedRaster, cancellation_check: Callable[[], None],
+    ) -> UnnormalizedPageOutput:
+        """Same output as :meth:`recognize_page`, but ``cancellation_check`` also
+        interrupts capacity waits and the running subprocess (used by the
+        opt-in parallel page path; the serial path is unchanged)."""
+        return self._recognize_page(page_id, raster, (), cancellation_check, None, interruptible=True)
+
     def recognize_page_with_minority(
         self,
         page_id: str,
@@ -242,6 +261,7 @@ class TesseractAdapter(EngineAdapter):
         primary_languages: tuple[str, ...] = (),
         cancellation_check: Callable[[], None] | None = None,
         deadline: float | None = None,
+        interruptible: bool = False,
     ) -> UnnormalizedPageOutput:
         if not self.readiness():
             self.initialize()
@@ -283,8 +303,14 @@ class TesseractAdapter(EngineAdapter):
                 if table_grid is not None:
                     command.extend(["--psm", "6"])
                 command.append("tsv")
-                with acquire_tesseract_capacity(timeout=remaining()):
-                    completed = run_hardened_subprocess(command, timeout=remaining(), env=env)
+                if interruptible:
+                    with acquire_tesseract_capacity(cancellation_check, timeout=remaining()):
+                        completed = run_hardened_subprocess(
+                            command, timeout=remaining(), env=env, cancellation_check=cancellation_check,
+                        )
+                else:
+                    with acquire_tesseract_capacity(timeout=remaining()):
+                        completed = run_hardened_subprocess(command, timeout=remaining(), env=env)
                 if completed.returncode != 0:
                     raise EngineUnavailableError(completed.stderr.strip() or "Tesseract returned a non-zero status")
                 return completed.stdout
