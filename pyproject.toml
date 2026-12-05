@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,7 +7,8 @@ name = "platen-document"
 version = "0.1.11"
 description = "Standalone local document-processing SDK extracted from PDFNest OCR V2"
 readme = "README.md"
-license = { text = "Apache-2.0" }
+license = "AGPL-3.0-or-later"
+license-files = ["LICENSE", "LICENSE-APACHE-2.0", "NOTICE"]
 authors = [
     { name = "Gimesha Nirmal", email = "gimeshaadikari23@gmail.com" },
 ]
@@ -20,7 +21,6 @@ dependencies = [
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: Apache Software License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.12",

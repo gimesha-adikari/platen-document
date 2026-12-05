@@ -1,0 +1,29 @@
+platen-document
+Copyright (c) 2026 Gimesha Nirmal
+
+Licensing
+---------
+
+Starting with the first release after version 0.1.11, platen-document is
+licensed under the GNU Affero General Public License, version 3 or (at your
+option) any later version (SPDX: AGPL-3.0-or-later). The full text is in the
+file LICENSE.
+
+A commercial licence for organisations that cannot comply with the AGPL is
+available from the author. See COMMERCIAL.md.
+
+Earlier releases
+----------------
+
+Releases of platen-document up to and including version 0.1.11 were
+published under the Apache License, Version 2.0. Those releases remain
+available under the Apache License 2.0 to everyone who received them. The
+text of that licence is kept in the file LICENSE-APACHE-2.0.
+
+Third-party software
+--------------------
+
+platen-document depends on third-party packages (for example PyMuPDF, which
+is available under the AGPL-3.0 or a commercial licence from Artifex). Each
+dependency is distributed under its own licence. This file does not change
+the terms of any third-party licence.

@@ -561,4 +561,13 @@ isolation requirements in the proposed 0.1.9 patch.
 
 ## License
 
-Licensed under the **Apache License 2.0**.
+platen-document is licensed under the **GNU Affero General Public License,
+version 3 or later** (`AGPL-3.0-or-later`). See [LICENSE](LICENSE).
+
+A commercial licence is available from the author for organisations that
+cannot comply with the AGPL. See [COMMERCIAL.md](COMMERCIAL.md); the author
+contact is the one listed in `pyproject.toml`.
+
+Releases up to and including 0.1.11 were published under the **Apache License
+2.0** and remain available under that licence
+([LICENSE-APACHE-2.0](LICENSE-APACHE-2.0)). See [NOTICE](NOTICE).
