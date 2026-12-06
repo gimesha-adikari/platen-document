@@ -613,6 +613,7 @@ dependencies = [
     { name = "pdfplumber" },
     { name = "pillow" },
     { name = "pymupdf" },
+    { name = "pypdfium2" },
     { name = "tesserocr", marker = "(platform_machine != 'ARM64' and sys_platform == 'win32') or (platform_release >= '24' and sys_platform == 'darwin') or (sys_platform != 'darwin' and sys_platform != 'win32')" },
 ]
 
@@ -633,6 +634,7 @@ requires-dist = [
     { name = "pillow", specifier = ">=12.3.0" },
     { name = "pymupdf", specifier = ">=1.28.0" },
     { name = "pypdf", marker = "extra == 'dev'", specifier = ">=5.0" },
+    { name = "pypdfium2", specifier = ">=4.30" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=9.1.1" },
     { name = "tesserocr", marker = "(platform_machine != 'ARM64' and sys_platform == 'win32') or (platform_release >= '24' and sys_platform == 'darwin') or (sys_platform != 'darwin' and sys_platform != 'win32')", specifier = ">=2.13" },
     { name = "twine", marker = "extra == 'dev'", specifier = ">=6.0.0" },
