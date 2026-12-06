@@ -4,19 +4,32 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "platen-document"
-version = "0.1.11"
+version = "0.2.0"
 description = "Standalone local document-processing SDK extracted from PDFNest OCR V2"
 readme = "README.md"
 license = "AGPL-3.0-or-later"
-license-files = ["LICENSE", "LICENSE-APACHE-2.0", "NOTICE"]
+license-files = [
+    "LICENSE",
+    "LICENSE-APACHE-2.0",
+    "NOTICE",
+    "src/platen_document/_data/tessdata/LICENSE",
+]
 authors = [
     { name = "Gimesha Nirmal", email = "gimeshaadikari23@gmail.com" },
 ]
 requires-python = ">=3.12"
 dependencies = [
-    "pymupdf>=1.28.0",
+    "pymupdf>=1.28.0,<2",
     "Pillow>=12.3.0",
     "pdfplumber>=0.11.10",
+    # Permissive (Apache-2.0 / BSD-3) PDFium binding, already pulled in by
+    # pdfplumber; the pd.open facade uses it directly for its preflight and
+    # for decrypted / page-subset working copies.
+    "pypdfium2>=4.30",
+    # Bundled-libtesseract OCR binding. No wheel exists for Windows ARM64, and
+    # the macOS wheels need macOS 15+ (Darwin 24+); the SDK falls back to the
+    # system Tesseract adapter on those platforms instead of failing to install.
+    "tesserocr>=2.13; sys_platform != 'win32' or platform_machine != 'ARM64'",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -40,6 +53,9 @@ dev = [
     "pytest>=9.1.1",
     "build>=1.2.0",
     "twine>=6.0.0",
+    # Test-only: schema validation of facade results, and encrypted fixtures.
+    "jsonschema>=4.23",
+    "pypdf>=5.0",
 ]
 
 [project.scripts]
@@ -50,6 +66,9 @@ package-dir = {"" = "src"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+platen_document = ["_data/tessdata/*", "schemas/*.json", "py.typed"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

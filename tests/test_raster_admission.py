@@ -249,7 +249,7 @@ def ocr_page(bounds=(0, 0, 100_000, 100_000)):
 
 def forbid_allocations(monkeypatch):
     from platen_document.engine import geometry, orchestration
-    from platen_document.engine.adapters import TesseractAdapter, PPOCRv6MediumAdapter
+    from platen_document.engine.adapters import TesseractAdapter, TesserocrAdapter, PPOCRv6MediumAdapter
     from platen_document.engine.routing import OCRRouter
     calls = []
     def forbidden(*args, **kw):
@@ -261,6 +261,7 @@ def forbid_allocations(monkeypatch):
     monkeypatch.setattr(orchestration, "_language_detection_sample", forbidden)
     monkeypatch.setattr(TesseractAdapter, "probe", forbidden)
     monkeypatch.setattr(TesseractAdapter, "recognize_page", forbidden)
+    monkeypatch.setattr(TesserocrAdapter, "recognize_page", forbidden)
     monkeypatch.setattr(PPOCRv6MediumAdapter, "recognize_page", forbidden)
     return calls
 

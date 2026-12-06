@@ -15,7 +15,7 @@ from typing import Callable, Mapping, Sequence
 import pymupdf as fitz
 
 from ._compat import GLOBAL_TESSERACT_CAPACITY
-from .adapters import EngineAdapter, PPOCRv6MediumAdapter, TesseractAdapter
+from .adapters import EngineAdapter, PPOCRv6MediumAdapter, TesseractAdapter, TesserocrAdapter
 from .contracts import (
     DocumentResult,
     LanguageMetadata,
@@ -67,6 +67,7 @@ class OCRV2Worker:
         # beyond the global Tesseract concurrency limit. 1 keeps the serial path.
         self.max_parallel_pages = max_parallel_pages
         self.adapters = dict(adapters or {
+            "tesserocr_v2": TesserocrAdapter("eng", table_aware_ocr=table_aware_ocr),
             "tesseract_v2": TesseractAdapter("eng", table_aware_ocr=table_aware_ocr),
             "ppocrv6_medium_v2": PPOCRv6MediumAdapter(),
         })
@@ -134,7 +135,7 @@ class OCRV2Worker:
 
     def _ocr_page(
         self,
-        adapter: TesseractAdapter,
+        adapter: "TesseractAdapter | TesserocrAdapter",
         page_id: str,
         raster: object,
         page_index: int,
@@ -210,6 +211,10 @@ class OCRV2Worker:
                 tesseract_binary=tess_adapter.tesseract_binary,
                 table_aware_ocr=tess_adapter.table_aware_ocr,
             )
+        bundled_adapter = self.adapters.get("tesserocr_v2")
+        if isinstance(bundled_adapter, TesserocrAdapter) and policy.mode is OCRLanguageMode.EXPLICIT and bundled_adapter.languages != policy.engine_expression:
+            self.adapters["tesserocr_v2"] = bundled_adapter.with_languages(policy.engine_expression)
+            bundled_adapter.shutdown()
         source_path = Path(pdf_path)
         pages: list[PageResult] = []
         provenance: list[Provenance] = []
@@ -302,8 +307,8 @@ class OCRV2Worker:
                             parallel_page = (
                                 executor is not None
                                 and policy.mode is not OCRLanguageMode.AUTO
-                                and route.engine_id == "tesseract_v2"
-                                and isinstance(self.adapters.get("tesseract_v2"), TesseractAdapter)
+                                and route.engine_id in {"tesserocr_v2", "tesseract_v2"}
+                                and isinstance(self.adapters.get(route.engine_id), (TesseractAdapter, TesserocrAdapter))
                             )
                             if executor is not None:
                                 if parallel_page:
@@ -378,7 +383,7 @@ class OCRV2Worker:
                                 adapter.initialize()
                             if not adapter.readiness():
                                 raise RuntimeError(f"adapter {route.engine_id} did not reach readiness")
-                            if parallel_page and isinstance(adapter, TesseractAdapter):
+                            if parallel_page and isinstance(adapter, (TesseractAdapter, TesserocrAdapter)):
                                 future = executor.submit(
                                     self._ocr_page, adapter, page_id, raster, page_index, decision, policy,
                                     profile, started, page_timeout_seconds, worker_cancel,

@@ -33,7 +33,7 @@ from .base import EngineAdapter, EngineAvailability, provenance_from_description
 
 def _tsv_words(tsv: str) -> dict[tuple[str, str, str], list[dict[str, Any]]]:
     grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
-    for row in csv.DictReader(io.StringIO(tsv), delimiter="\t"):
+    for row in csv.DictReader(io.StringIO(tsv), delimiter="\t", quoting=csv.QUOTE_NONE):
         text = str(row.get("text", "")).strip()
         try:
             confidence = float(row.get("conf", "-1"))
@@ -191,7 +191,7 @@ class TesseractAdapter(EngineAdapter):
                     completed = run_hardened_subprocess(command, timeout=self.timeout, env=env)
             if completed.returncode != 0:
                 return LanguageProbe(languages, "", -1.0)
-            rows = list(csv.DictReader(io.StringIO(completed.stdout), delimiter="\t"))
+            rows = list(csv.DictReader(io.StringIO(completed.stdout), delimiter="\t", quoting=csv.QUOTE_NONE))
             words = [str(row.get("text", "")).strip() for row in rows if str(row.get("text", "")).strip()]
             confidences = []
             confident_script_words: Counter[str] = Counter()

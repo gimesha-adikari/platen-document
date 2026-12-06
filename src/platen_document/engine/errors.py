@@ -19,6 +19,24 @@ class EngineUnavailableError(OCRV2Error):
     pass
 
 
+class TessdataMissingError(EngineUnavailableError):
+    """Requested Tesseract language data is not available to the bundled engine.
+
+    ``missing`` lists the language ids (``osd`` is never reported here: missing
+    orientation data only disables orientation detection).  ``hint`` tells the
+    caller how to supply the data.
+    """
+
+    def __init__(self, missing: tuple[str, ...], searched: tuple[str, ...], hint: str) -> None:
+        self.missing = tuple(missing)
+        self.searched = tuple(searched)
+        self.hint = hint
+        super().__init__(
+            f"Tesseract language data not found for: {', '.join(self.missing)}. "
+            f"Searched: {', '.join(self.searched) or 'no directories'}. {hint}"
+        )
+
+
 class NativeTextUndecidedError(OCRV2Error):
     pass
 

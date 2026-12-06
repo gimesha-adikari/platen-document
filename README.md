@@ -12,6 +12,7 @@ Dramatiq, authentication, billing, HTTP services, or application storage.
 
 ## Features
 
+- One-line `pd.open` / `pd.convert` API with typed results and errors
 - Native PDF text extraction
 - Automatic native/scanned-page routing
 - Local Tesseract OCR
@@ -40,9 +41,19 @@ Install the SDK from PyPI:
 pip install platen-document
 ```
 
-### System dependency
+### OCR engine
 
-OCR features require a local **Tesseract OCR** installation.
+English OCR works out of the box: `pip install platen-document` installs the
+[`tesserocr`](https://pypi.org/project/tesserocr/) wheel (which bundles the
+Tesseract engine) and the package ships the English and orientation language
+data, so no system package and no download is needed.
+
+A system **Tesseract OCR** installation is only needed when
+
+- your platform has no `tesserocr` wheel (for example Windows ARM64 or macOS
+  older than 15; the SDK then uses the system Tesseract automatically), or
+- you want extra languages through the system packages, or use `AUTO`
+  language detection.
 
 On Ubuntu/Debian:
 
@@ -51,7 +62,10 @@ sudo apt update
 sudo apt install tesseract-ocr
 ```
 
-Additional Tesseract language packs can be installed separately when needed.
+Additional languages for the bundled engine are supplied through
+`PLATEN_DOCUMENT_TESSDATA_DIR` or `TESSDATA_PREFIX`. See
+[docs/ocr-engines.md](docs/ocr-engines.md) for engine selection, languages and
+the platform support table.
 
 Verify the SDK and your local OCR environment:
 
@@ -64,13 +78,56 @@ platen-document doctor
 ## Quick start
 
 ```python
+import platen_document as pd
+
+with pd.open("scan.pdf") as doc:          # lazy: nothing runs until you ask
+    print(doc.text)                        # OCR only on pages without a text layer
+    print(doc.pages[0].text)               # one page
+    print(doc.markdown())                  # structured Markdown
+    doc.searchable("scan-searchable.pdf")  # invisible OCR text layer
+    doc.highlight(["invoice", "total"], "scan-highlighted.pdf")
+
+pd.convert("scan.pdf", "scan.md")          # .md, .txt, .json or .pdf (searchable)
+```
+
+Every call takes the same options: `password`, `pages` (`"1-3,5"`, `[1, -1]`),
+`languages` (`"en"`, `["eng", "deu"]`), `timeout` (seconds) and `cancel` (a
+`threading.Event` or a callable). Results are frozen dataclasses with
+`to_dict()` matching a versioned JSON schema shipped in the package
+(`pd.schema_path()`), and every error is a `pd.PlatenError` with a stable
+`code` and a `hint`:
+
+```python
+try:
+    text = pd.open("locked.pdf").text
+except pd.PasswordRequired as exc:
+    print(exc.code, exc.hint)
+```
+
+From the shell:
+
+```bash
+platen-document convert scan.pdf scan.md --pages 1-3 --languages en
+```
+
+More copy-paste examples: [docs/quickstart.md](docs/quickstart.md). The
+design and its limits are in [docs/design/0.2-facade.md](docs/design/0.2-facade.md).
+
+### Advanced layer
+
+`DocumentProcessor` and `EngineConfiguration` remain available, unchanged, for
+full control over routing, profiles, language detection and canonical results.
+The facade is built on them and gives the same text for the same file and
+settings.
+
+```python
 from platen_document import DocumentProcessor
 
 processor = DocumentProcessor()
 
 # Extract text
 text_result = processor.extract_text("document.pdf")
-print(text_result.text)
+print(processor.render_text(text_result))
 
 # Extract structured document data
 document = processor.extract_document("document.pdf")
@@ -324,8 +381,9 @@ retain their existing visible-space behavior.
 
 Python dependencies are declared in `pyproject.toml`.
 
-The SDK discovers the local Tesseract executable, tessdata directory, and
-installed language packs.
+The SDK uses the bundled `tesserocr` engine and its packaged English data when
+available, and otherwise discovers the local Tesseract executable, tessdata
+directory, and installed language packs.
 
 It does **not** install operating-system packages or download OCR models.
 
@@ -548,14 +606,14 @@ dist/
 ## Requirements
 
 See the [raster security contract](docs/raster-security.md) for mandatory raster
-limits, typed rejection behavior, compatibility changes and remaining native
-isolation requirements in the proposed 0.1.9 patch.
+limits, typed rejection behavior and remaining native isolation requirements.
 
 - Python 3.12+
-- Tesseract OCR
+- tesserocr (installed automatically; system Tesseract OCR is optional, see above)
 - PyMuPDF
 - Pillow
 - pdfplumber
+- pypdfium2
 
 ---
 

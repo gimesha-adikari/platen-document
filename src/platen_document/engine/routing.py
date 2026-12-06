@@ -11,6 +11,9 @@ from .errors import EngineUnavailableError, NativeTextUndecidedError
 from .native import NativeDecision, NativeValidationResult
 from .validation import OCRProfile
 
+BUNDLED_OCR_ENGINE = "tesserocr_v2"
+SYSTEM_OCR_ENGINE = "tesseract_v2"
+
 
 @dataclass(frozen=True)
 class RoutePlan:
@@ -43,10 +46,32 @@ class OCRRouter:
             return RoutePlan("NATIVE", reason="blank page has no OCR content")
         if decision.decision == NativeDecision.UNDECIDED:
             raise NativeTextUndecidedError("native validator could not safely select native text or visual OCR")
-        candidates = [self.policy.preferred_engine, self.policy.fallback_engine]
-        if profile is OCRProfile.SEARCHABLE_PDF_V2:
-            candidates = [self.policy.preferred_engine, self.policy.fallback_engine]
-        for engine_id in candidates:
+        for engine_id in self._candidates():
             if self._available(engine_id):
                 return RoutePlan("OCR", engine_id=engine_id, reason=f"{decision.decision}:{decision.classification.value}")
-        raise EngineUnavailableError("no configured OCR adapter is available for the requested profile")
+        raise EngineUnavailableError(
+            "no configured OCR adapter is available for the requested profile"
+            + self._unavailable_detail()
+        )
+
+    def _candidates(self) -> list[str]:
+        """Policy order, with the bundled tesserocr engine tried before system Tesseract.
+
+        Every policy that names ``tesseract_v2`` therefore prefers the zero-install
+        engine when it is registered, and falls back to the system binary otherwise.
+        """
+        ordered: list[str] = []
+        for engine_id in (self.policy.preferred_engine, self.policy.fallback_engine):
+            expanded = [BUNDLED_OCR_ENGINE, engine_id] if engine_id == SYSTEM_OCR_ENGINE and BUNDLED_OCR_ENGINE in self.adapters else [engine_id]
+            ordered.extend(item for item in expanded if item not in ordered)
+        return ordered
+
+    def _unavailable_detail(self) -> str:
+        reasons = []
+        for engine_id in self._candidates():
+            availability = getattr(self.adapters.get(engine_id), "availability", None)
+            if availability is not None:
+                detail = availability()
+                if not detail.available and detail.reason:
+                    reasons.append(f"{engine_id}: {detail.reason}")
+        return " (" + "; ".join(reasons) + ")" if reasons else ""

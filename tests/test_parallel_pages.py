@@ -33,7 +33,13 @@ def _pdf(tmp_path: Path, names: tuple[str, ...], pages: int | None = None) -> Pa
 
 
 def _processor(workers: int) -> DocumentProcessor:
-    return DocumentProcessor(EngineConfiguration(max_parallel_pages=workers))
+    processor = DocumentProcessor(EngineConfiguration(max_parallel_pages=workers))
+    # These tests exercise the system-Tesseract page path (they patch
+    # TesseractAdapter); the bundled tesserocr engine is covered in
+    # tests/test_tesserocr_engine.py.
+    for worker in (processor._ocr_worker, processor._structured_processor.ocr_worker):
+        worker.adapters.pop("tesserocr_v2", None)
+    return processor
 
 
 def _comparable(result):
