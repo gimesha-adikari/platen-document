@@ -49,6 +49,9 @@ dev = [
     "pytest>=9.1.1",
     "build>=1.2.0",
     "twine>=6.0.0",
+    # Test-only: schema validation of facade results, and encrypted fixtures.
+    "jsonschema>=4.23",
+    "pypdf>=5.0",
 ]
 
 [project.scripts]
@@ -61,7 +64,7 @@ package-dir = {"" = "src"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-platen_document = ["_data/tessdata/*"]
+platen_document = ["_data/tessdata/*", "schemas/*.json", "py.typed"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

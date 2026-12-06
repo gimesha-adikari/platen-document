@@ -1,0 +1,434 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:platen-document:facade:1",
+  "title": "platen-document facade results, schema version 1.x",
+  "description": "Every facade result's to_dict(). Select the definition by the 'kind' field. Additive changes bump the minor version; breaking changes ship facade-2.schema.json.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/page_text"
+    },
+    {
+      "$ref": "#/$defs/document_text"
+    },
+    {
+      "$ref": "#/$defs/markdown"
+    },
+    {
+      "$ref": "#/$defs/table"
+    },
+    {
+      "$ref": "#/$defs/searchable"
+    },
+    {
+      "$ref": "#/$defs/highlight_match"
+    },
+    {
+      "$ref": "#/$defs/highlight"
+    },
+    {
+      "$ref": "#/$defs/conversion"
+    }
+  ],
+  "$defs": {
+    "page_text": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "page_text"
+        },
+        "schema_version": {
+          "type": "string",
+          "pattern": "^1\\.\\d+$"
+        },
+        "index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "number": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "text": {
+          "type": "string"
+        },
+        "source": {
+          "enum": [
+            "text_layer",
+            "ocr",
+            "hybrid",
+            "none"
+          ]
+        },
+        "status": {
+          "enum": [
+            "ok",
+            "blank",
+            "partial",
+            "failed"
+          ]
+        },
+        "width": {
+          "type": "number"
+        },
+        "height": {
+          "type": "number"
+        },
+        "rotation": {
+          "type": "integer"
+        },
+        "error_code": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "schema_version",
+        "index",
+        "number",
+        "text",
+        "source",
+        "status",
+        "width",
+        "height",
+        "rotation",
+        "error_code"
+      ]
+    },
+    "document_text": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "document_text"
+        },
+        "schema_version": {
+          "type": "string",
+          "pattern": "^1\\.\\d+$"
+        },
+        "filename": {
+          "type": "string"
+        },
+        "page_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "text": {
+          "type": "string"
+        },
+        "ocr_pages": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "text_layer_pages": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "pages": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/page_text"
+          }
+        }
+      },
+      "required": [
+        "kind",
+        "schema_version",
+        "filename",
+        "page_count",
+        "text",
+        "ocr_pages",
+        "text_layer_pages",
+        "pages"
+      ]
+    },
+    "markdown": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "markdown"
+        },
+        "schema_version": {
+          "type": "string",
+          "pattern": "^1\\.\\d+$"
+        },
+        "markdown": {
+          "type": "string"
+        },
+        "pages": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "page_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ocr_pages": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "kind",
+        "schema_version",
+        "markdown",
+        "pages",
+        "page_count",
+        "ocr_pages",
+        "warnings"
+      ]
+    },
+    "table": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "table"
+        },
+        "schema_version": {
+          "type": "string",
+          "pattern": "^1\\.\\d+$"
+        },
+        "page": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "headers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "rows": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "bbox": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 4,
+              "maxItems": 4
+            }
+          ]
+        },
+        "source": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "schema_version",
+        "page",
+        "headers",
+        "rows",
+        "bbox",
+        "source"
+      ]
+    },
+    "searchable": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "searchable"
+        },
+        "schema_version": {
+          "type": "string",
+          "pattern": "^1\\.\\d+$"
+        },
+        "output": {
+          "type": "string"
+        },
+        "pages": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "ocr_pages": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      },
+      "required": [
+        "kind",
+        "schema_version",
+        "output",
+        "pages",
+        "ocr_pages"
+      ]
+    },
+    "highlight_match": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "highlight_match"
+        },
+        "schema_version": {
+          "type": "string",
+          "pattern": "^1\\.\\d+$"
+        },
+        "term": {
+          "type": "string"
+        },
+        "page": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "schema_version",
+        "term",
+        "page",
+        "text"
+      ]
+    },
+    "highlight": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "highlight"
+        },
+        "schema_version": {
+          "type": "string",
+          "pattern": "^1\\.\\d+$"
+        },
+        "output": {
+          "type": "string"
+        },
+        "terms": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "matches": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/highlight_match"
+          }
+        },
+        "not_found": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "pages": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "ocr_pages": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      },
+      "required": [
+        "kind",
+        "schema_version",
+        "output",
+        "terms",
+        "matches",
+        "not_found",
+        "pages",
+        "ocr_pages"
+      ]
+    },
+    "conversion": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "conversion"
+        },
+        "schema_version": {
+          "type": "string",
+          "pattern": "^1\\.\\d+$"
+        },
+        "output": {
+          "type": "string"
+        },
+        "format": {
+          "enum": [
+            "md",
+            "txt",
+            "json",
+            "pdf"
+          ]
+        },
+        "pages": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "ocr_pages": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      },
+      "required": [
+        "kind",
+        "schema_version",
+        "output",
+        "format",
+        "pages",
+        "ocr_pages"
+      ]
+    }
+  }
+}
