@@ -9,24 +9,21 @@ dispatching the workflow and PyPI actions are done by the owner.
 > worker's own tests pass against it. 0.2.0 also changes the licence to
 > AGPL-3.0-or-later, so check the worker's licence position before bumping.
 
-## 0. Before you start: the release workflow only authorises 0.1.11
+## 0. Before you start: the release workflow authorises exactly 0.2.0
 
-`.github/workflows/release.yml` deliberately allow-lists one version. Both gate
-scripts fail closed unless the version is exactly `0.1.11`, and
-`tests/test_release_workflow_security.py` asserts that `0.2.0` is rejected. With
-`pyproject.toml` at `0.2.0`, a dispatch fails in the preflight step and publishes
-nothing. The workflow allow-list and that test must be updated together, in a
-reviewed change on `main`, before step 4. Either:
+`.github/workflows/release.yml` deliberately allow-lists one version, written as
+a literal in each gate. Both gate scripts and the manifest step fail closed
+unless the version is exactly `0.2.0`, and
+`tests/test_release_workflow_security.py` asserts that `0.2.0` is accepted and
+that every other version (including `0.1.11` and `0.2.1`) is rejected. This
+branch carries that change.
 
-- (a) move the allow-list to one workflow-level constant (for example
-  `env: AUTHORIZED_SDK_VERSION: "0.2.0"`) that both gate scripts and the
-  manifest step read, and make the test read that constant instead of literal
-  `0.1.11`; or
-- (b) replace the literal `0.1.11` with `0.2.0` in the workflow and the test.
-
-Deriving the version from `pyproject.toml` alone would remove the deliberate
-"exact version must be authorised in the workflow" check, so it is not
-recommended. As of this branch the workflow still says `0.1.11`.
+The repeated literal pins are an explicit approval gate, not duplication to
+remove. Do not replace them with a shared constant or derive them from
+`pyproject.toml`. The next release (for example 0.2.1) must repeat the same
+explicit change in its own reviewed change: replace the literal version in the
+workflow and in the test together, and leave the legacy `0.1.8` CI-candidate
+strings alone.
 
 ## 1. Merge the PRs in order
 
@@ -35,8 +32,8 @@ Each branch is stacked on the previous one:
 1. `feat/ocr-tesserocr-engine` (bundled tesserocr engine, TSV fix)
 2. `feat/pd-open-facade` (`pd.open` / `pd.convert`, CLI `convert`)
 3. `feat/pd-mixed-searchable` (PyMuPDF `<2` cap, mixed-document searchable PDFs)
-4. The release-workflow allow-list change from step 0 (its own PR, or part of 5)
-5. `chore/release-0.2.0` (version 0.2.0, changelog, this file)
+4. `chore/release-0.2.0` (version 0.2.0, changelog, this file, and the step 0
+   workflow allow-list change)
 
 Use merge commits, or rebase each later branch onto `main` after a squash merge.
 Otherwise every later PR repeats the earlier commits. Wait for **SDK CI**
