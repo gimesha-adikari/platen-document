@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
 from ..diagnostics.doctor import build_doctor_report
-from ..engine.adapters import PPOCRv6MediumAdapter, TesseractAdapter
+from ..engine.adapters import PPOCRv6MediumAdapter, TesseractAdapter, TesserocrAdapter
 from ..engine.geometry import (
     RasterDpiMetadataPolicy,
     RasterPreparer,
@@ -156,6 +156,12 @@ class DocumentProcessor:
         )
         return OCRV2Worker(
             adapters={
+                "tesserocr_v2": TesserocrAdapter(
+                    "eng",
+                    timeout=self.config.tesseract_timeout,
+                    tessdata_dir=self.config.tessdata_dir,
+                    table_aware_ocr=table_aware_ocr,
+                ),
                 "tesseract_v2": tesseract,
                 "ppocrv6_medium_v2": PPOCRv6MediumAdapter(),
             },
