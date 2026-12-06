@@ -124,6 +124,8 @@ def _translate(exc: Exception, control: _Control | None) -> PlatenError:
         return _engine_error(message)
     if isinstance(exc, engine_errors.RasterAdmissionError):
         return ResourceLimitExceeded(message)
+    if isinstance(exc, engine_errors.PDFPasswordError) and exc.reason == engine_errors.PDFPasswordError.REQUIRED:
+        return PasswordRequired("the PDF is password-protected")
     if isinstance(exc, ValueError) and "password authentication failed" in message:
         return WrongPassword("the PDF password was rejected")
     if isinstance(exc, ValueError) and "exceeds the configured" in message:

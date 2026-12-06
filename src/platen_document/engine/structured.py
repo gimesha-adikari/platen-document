@@ -40,6 +40,7 @@ from .contracts import (
 from .geometry import PreparedRaster, effective_raster_limit, raster_env_int, raster_policy
 from .orchestration import OCRV2Worker
 from .adapters.tesseract import TesseractAdapter
+from .errors import check_pdf_password
 
 
 STRUCTURED_SCHEMA_VERSION = "ocr_v2_structured_document.v1"
@@ -1247,13 +1248,20 @@ class StructuredDocumentProcessor:
         routing_policy: str = "AUTO",
         cancellation_check: Callable[[], None] | None = None,
         page_progress_callback: Callable[[int, int, StructuredPage], None] | None = None,
+        password: str | None = None,
     ) -> StructuredDocumentResult:
+        """Build the structured result for a local PDF.
+
+        ``password`` opens an encrypted PDF (ignored for unencrypted files);
+        a missing or rejected password raises ``PDFPasswordError``.
+        """
         source_path = Path(pdf_path)
         started = time.monotonic()
         source_size = source_path.stat().st_size
         if source_size > structured_max_input_bytes():
             raise ValueError("structured OCR input exceeds the configured byte limit")
         with fitz.open(str(source_path)) as document:
+            check_pdf_password(document, password)
             if len(document) == 0 or len(document) > structured_max_pages():
                 raise ValueError("structured OCR input exceeds the configured page limit")
             ocr_worker = self.ocr_worker or OCRV2Worker(
@@ -1268,6 +1276,7 @@ class StructuredDocumentProcessor:
             with raster_policy(structured_max_raster_pixels(), cancellation_check):
                 ocr_result = ocr_worker.process_document(
                     source_path,
+                    password=password,
                     language=language,
                     language_mode=language_mode,
                     languages=languages,
@@ -1297,7 +1306,11 @@ class StructuredDocumentProcessor:
                         plumber_attempted = True
                         try:
                             import pdfplumber
-                            plumber_doc = pdfplumber.open(str(source_path))
+                            plumber_doc = (
+                                pdfplumber.open(str(source_path), password=password)
+                                if password
+                                else pdfplumber.open(str(source_path))
+                            )
                         except Exception:
                             plumber_doc = None
                     if plumber_doc is not None and classification in {PageContentClassification.TEXT_NATIVE.value, PageContentClassification.MIXED.value}:

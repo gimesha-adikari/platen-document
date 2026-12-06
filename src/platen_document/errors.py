@@ -1,9 +1,10 @@
 """Typed errors raised by the ``pd.open`` / ``pd.convert`` facade.
 
 Every error has a stable machine-readable ``code`` and a human ``hint`` that
-says how to fix the problem. These classes are raised only at the facade
-boundary; the engine's internal exceptions are unchanged and are kept as
-``__cause__`` for debugging.
+says how to fix the problem. These classes are raised at the facade
+boundary (and, for encrypted PDFs, ``PasswordRequired`` / ``WrongPassword`` by
+``DocumentProcessor`` too); the engine's internal exceptions are unchanged and
+are kept as ``__cause__`` for debugging.
 """
 
 from __future__ import annotations
@@ -61,12 +62,14 @@ class UnsupportedFormat(PlatenError):
     default_hint = "Use a PDF input; outputs may end in .md, .txt, .json or .pdf."
 
 
-class PasswordRequired(PlatenError):
+class PasswordRequired(PlatenError, ValueError):
+    # Also a ValueError: DocumentProcessor raised a bare ValueError for
+    # encrypted PDFs before 0.2.2, and ``except ValueError`` keeps working.
     code = "password_required"
     default_hint = "The PDF is encrypted: pass password='...' (CLI: --password or --password-file)."
 
 
-class WrongPassword(PlatenError):
+class WrongPassword(PlatenError, ValueError):
     code = "wrong_password"
     default_hint = "The password was rejected: check it, including case and keyboard layout."
 

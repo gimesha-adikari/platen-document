@@ -18,6 +18,7 @@ import pymupdf as fitz
 
 from .contracts import DocumentResult, OCRToken, PageGeometry, PageProcessingSource, Rect
 from .errors import (
+    check_pdf_password,
     AnnotationWriteError,
     EngineUnavailableError,
     OCRTimeoutError,
@@ -546,8 +547,7 @@ def apply_region_markup(
     _check(cancellation_check)
     with fitz.open(str(input_path)) as document:
         page_count = len(document)
-        if document.needs_pass and (not password or document.authenticate(password) <= 0):
-            raise ValueError("PDF password authentication failed")
+        check_pdf_password(document, password)
         if result is not None:
             _validate_result_for_pdf(result, document)
 

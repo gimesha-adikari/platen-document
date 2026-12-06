@@ -27,7 +27,7 @@ from .contracts import (
     SourceMetadata,
     UnnormalizedPageOutput,
 )
-from .errors import ConfigurationError, EngineUnavailableError, RasterAdmissionError, LanguageDetectionUncertainError, OCRCancellationError, OCRTimeoutError
+from .errors import check_pdf_password, ConfigurationError, EngineUnavailableError, RasterAdmissionError, LanguageDetectionUncertainError, OCRCancellationError, OCRTimeoutError
 from .geometry import RasterPreparer, page_geometry_from_pdf, effective_raster_limit, raster_policy
 from .language_policy import FusedLanguageDetector, LanguageDecisionStatus, OCRLanguageMode, OCRLanguagePolicy
 from .native import NativeDecision, NativeExtractor, NativeValidator
@@ -230,9 +230,7 @@ class OCRV2Worker:
         if requested_page_indices is not None and any(index < 0 for index in requested_page_indices):
             raise ValueError("page_indices must contain non-negative zero-based page indexes")
         with fitz.open(str(source_path)) as document:
-            if document.needs_pass:
-                if not password or document.authenticate(password) <= 0:
-                    raise ValueError("PDF password authentication failed")
+            check_pdf_password(document, password)
             source = SourceMetadata(source_id=str(source_path.resolve()), page_count=len(document), filename=source_path.name)
             if requested_page_indices is None:
                 selected_page_indices = tuple(range(len(document)))
