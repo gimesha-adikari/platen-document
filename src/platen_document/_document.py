@@ -246,6 +246,90 @@ def _prepared_source(
         yield target, selected
 
 
+def _runs(flags: tuple[bool, ...]) -> list[tuple[bool, int, int]]:
+    """Consecutive ``(flag, start, stop)`` runs of equal flags."""
+    runs: list[tuple[bool, int, int]] = []
+    for index, flag in enumerate(flags):
+        if runs and runs[-1][0] == flag:
+            runs[-1] = (flag, runs[-1][1], index + 1)
+        else:
+            runs.append((flag, index, index + 1))
+    return runs
+
+
+def _write_mixed_searchable(
+    processor: "DocumentProcessor", source: Path, result: Any, native: tuple[bool, ...], target: Path, control: _Control,
+) -> None:
+    """Searchable PDF for a document mixing text-layer pages and scanned pages.
+
+    The scanned pages are copied (pypdfium2) into a private subset PDF, the
+    existing searchable-PDF renderer adds the text layer using the OCR result
+    already computed for them (re-indexed to the subset, no second OCR pass),
+    and the output is reassembled in the original order: text-layer pages are
+    copied through unchanged, scanned pages come from the rendered subset.
+    Outlines and document metadata are not carried over. The destination is
+    replaced only after the whole document was written.
+    """
+    from dataclasses import replace
+
+    import pypdfium2 as pdfium
+
+    from .engine.contracts import SourceMetadata
+
+    scanned = [index for index, flag in enumerate(native) if not flag]
+    position = {index: offset for offset, index in enumerate(scanned)}
+    with tempfile.TemporaryDirectory(prefix="platen-document-") as directory:
+        subset_pdf = Path(directory) / "scanned.pdf"
+        rendered_pdf = Path(directory) / "scanned-searchable.pdf"
+        assembled_pdf = Path(directory) / "assembled.pdf"
+        original = pdfium.PdfDocument(str(source))
+        try:
+            subset = pdfium.PdfDocument.new()
+            try:
+                subset.import_pages(original, scanned)
+                subset.save(str(subset_pdf))
+            finally:
+                subset.close()
+        finally:
+            original.close()
+        pages = tuple(
+            replace(result.pages[index], page_index=offset, page_id=f"page-{offset}")
+            for offset, index in enumerate(scanned)
+        )
+        subset_result = replace(
+            result,
+            source=SourceMetadata(source_id=f"{result.source.source_id}#scanned", page_count=len(pages), filename=subset_pdf.name),
+            pages=pages,
+            capabilities=frozenset(capability for page in pages for capability in page.capabilities),
+        )
+        control.check()
+        processor.make_searchable_pdf(subset_pdf, rendered_pdf, result=subset_result)
+        control.check()
+        original = pdfium.PdfDocument(str(source))
+        rendered = pdfium.PdfDocument(str(rendered_pdf))
+        output = pdfium.PdfDocument.new()
+        try:
+            for is_native, start, stop in _runs(native):
+                if is_native:
+                    output.import_pages(original, list(range(start, stop)), index=start)
+                else:
+                    output.import_pages(rendered, [position[index] for index in range(start, stop)], index=start)
+            output.save(str(assembled_pdf))
+        finally:
+            output.close()
+            rendered.close()
+            original.close()
+        control.check()
+        fd, staged_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".pdf", dir=target.parent)
+        os.close(fd)
+        staged = Path(staged_name)
+        try:
+            shutil.copyfile(assembled_pdf, staged)
+            os.replace(staged, target)
+        finally:
+            staged.unlink(missing_ok=True)
+
+
 # -- the public objects ------------------------------------------------------------------
 
 class Page:
@@ -521,23 +605,37 @@ class Document:
                     )
                     self._raise_for_failed_pages([p for p in result.pages if p.status.value == "FAILED"], languages)
                     control.check()
-                    if all(page.processing_source.value == "NATIVE_EXTRACTION" for page in result.pages):
-                        # Every page already has a validated text layer: it is
-                        # searchable as is (the renderer only accepts scans).
-                        shutil.copyfile(source, target)
-                    else:
-                        from .engine.errors import RenderingNotEligibleError
+                    native = tuple(page.processing_source.value == "NATIVE_EXTRACTION" for page in result.pages)
+                    from .engine.errors import RenderingNotEligibleError
 
-                        try:
+                    try:
+                        if all(native):
+                            # Every page already has a validated text layer: it is
+                            # searchable as is (the renderer only accepts scans).
+                            shutil.copyfile(source, target)
+                        elif not any(native):
                             processor.make_searchable_pdf(source, target, result=result)
-                        except RenderingNotEligibleError as exc:
-                            if exc.reason_code != "SOURCE_IMAGE_MISSING":
-                                raise
+                        else:
+                            _write_mixed_searchable(processor, source, result, native, target, control)
+                    except RenderingNotEligibleError as exc:
+                        rotated = [
+                            mapping[page.page_index] + 1
+                            for page, is_native in zip(result.pages, native, strict=True)
+                            if not is_native and page.geometry.rotation % 360
+                        ]
+                        if exc.reason_code == "READING_ORDER_MISMATCH" and rotated:
                             raise NotSupported(
-                                "searchable PDFs of documents that mix text-layer pages and scanned pages "
-                                "are not supported yet",
-                                hint="Select only the scanned pages with pages=..., or use the text with doc.text.",
+                                f"scanned page(s) {', '.join(map(str, rotated))} carry a /Rotate page attribute, "
+                                "which the searchable-PDF renderer does not support yet",
+                                hint="Select the other pages with pages=..., or use the text with doc.text.",
                             ) from exc
+                        if exc.reason_code != "SOURCE_IMAGE_MISSING":
+                            raise
+                        raise NotSupported(
+                            "a page that needs OCR has no embedded page image (for example vector text with an "
+                            "unusable text layer); the searchable-PDF renderer only adds text to scanned images",
+                            hint="Select the other pages with pages=..., or use the text with doc.text.",
+                        ) from exc
             return SearchableResult(
                 output=str(target),
                 pages=tuple(index + 1 for index in mapping),

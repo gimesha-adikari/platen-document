@@ -356,7 +356,7 @@ def test_results_validate_against_schema(fixtures, tmp_path):
         assert validator.is_valid(result.to_dict()), result
 
 
-def test_searchable_mixed_document_is_typed_not_supported(fixtures, tmp_path):
+def test_searchable_mixed_document_is_supported(fixtures, tmp_path):
     import pypdfium2 as pdfium
 
     mixed = tmp_path / "mixed.pdf"
@@ -369,7 +369,7 @@ def test_searchable_mixed_document_is_typed_not_supported(fixtures, tmp_path):
     combined.close()
     with pd.open(mixed) as doc:
         assert doc.extract().ocr_pages == (2,)
-        with pytest.raises(pd.NotSupported):
-            doc.searchable(tmp_path / "mixed-out.pdf")
+        # Formerly NotSupported; mixed documents are supported since feat/pd-mixed-searchable.
+        assert doc.searchable(tmp_path / "mixed-out.pdf").ocr_pages == (2,)
         assert doc.searchable(tmp_path / "scan-only.pdf", pages=[2]).ocr_pages == (2,)
         assert doc.searchable(tmp_path / "text-only.pdf", pages=[1]).ocr_pages == ()
