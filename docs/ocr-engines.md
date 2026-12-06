@@ -123,9 +123,12 @@ by the AGPL that applies to the SDK code.
 ## Platform support
 
 `tesserocr` is a hard dependency with the marker
-`(sys_platform != 'win32' or platform_machine != 'ARM64') and (sys_platform != 'darwin' or platform_release >= '24')`,
-so pip does not try to build it from source where no wheel exists. Wheel tags are
-those of `tesserocr` 2.13.0 on PyPI.
+`sys_platform != 'win32' or platform_machine != 'ARM64'`, so pip does not try to
+build it from source on Windows ARM64, where no wheel exists. The marker does not
+look at the OS version (`platform_release` is a kernel string on Linux that
+`packaging` cannot compare as a version), so macOS before 15 is not excluded:
+there pip tries to build `tesserocr` from source, which needs Tesseract
+development files. Wheel tags are those of `tesserocr` 2.13.0 on PyPI.
 
 | Platform | `tesserocr` wheel | Behaviour |
 |---|---|---|
@@ -134,9 +137,9 @@ those of `tesserocr` 2.13.0 on PyPI.
 | Linux x86_64, musl (Alpine) | yes (musllinux 1.2) | bundled engine |
 | Linux aarch64, musl | **no** | `pip install` tries a source build and fails unless libtesseract headers are present; install system Tesseract and its development headers, or use another image |
 | macOS 15+, arm64 and x86_64 | yes (`macosx_15_0`) | bundled engine |
-| macOS before 15 | no (marker skips it) | system Tesseract adapter |
+| macOS before 15 | **no** (wheels are tagged `macosx_15_0`) | `pip install` tries a source build of `tesserocr`, which needs Tesseract development files (e.g. Homebrew `tesseract`); the bundled engine needs macOS 15+ |
 | Windows x64 | yes | bundled engine |
-| Windows ARM64 | **no** (marker skips it) | system Tesseract adapter |
+| Windows ARM64 | **no** (marker skips it) | uses system Tesseract (adapter) |
 
 Python versions: the 2.13.0 wheels on PyPI cover CPython 3.12 to 3.15 (including
 free-threaded builds). The bundled engine has been run in this repository on

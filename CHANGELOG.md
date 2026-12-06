@@ -60,8 +60,12 @@
 
 - There is no `tesserocr` wheel for Linux aarch64 with musl (Alpine ARM).
   `pip install` attempts a source build there; use system Tesseract with its
-  development headers, or another base image. Windows ARM64 and macOS before 15
-  skip `tesserocr` and use the system Tesseract adapter.
+  development headers, or another base image.
+- The bundled engine needs macOS 15 or later (the `tesserocr` wheels are tagged
+  `macosx_15_0`). On older macOS, pip attempts a source build of `tesserocr`,
+  which needs Tesseract development files; otherwise use system Tesseract.
+- Windows ARM64 has no `tesserocr` wheel. The dependency marker skips it there
+  and the SDK uses the system Tesseract adapter.
 - Searchable PDFs: scanned pages that carry a `/Rotate` page attribute, and pages
   that need OCR but contain no embedded image, raise `NotSupported`. The
   advanced layer fails the same way. In mixed-document outputs, outlines and

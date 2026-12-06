@@ -595,7 +595,8 @@ def test_wheel_contains_the_tessdata_and_licence_metadata(built):
         assert "License-File: src/platen_document/_data/tessdata/LICENSE" in metadata
         requirement = next(line for line in metadata.splitlines() if line.startswith("Requires-Dist: tesserocr"))
         assert "tesserocr>=2.13" in requirement
-        assert "win32" in requirement and "ARM64" in requirement and "darwin" in requirement
+        assert "win32" in requirement and "ARM64" in requirement
+        assert "platform_release" not in requirement and "platform_version" not in requirement
         notice = archive.read(next(n for n in names if n.endswith("licenses/NOTICE"))).decode()
         assert "tessdata_fast" in notice and EXPECTED_HASHES["eng.traineddata"] in notice
 
@@ -611,20 +612,50 @@ def test_sdist_contains_the_tessdata(built):
         assert "NOTICE" in members
 
 
-def test_declared_dependency_marker_excludes_only_platforms_without_a_wheel():
+def _tesserocr_requirement():
     from packaging.requirements import Requirement
 
     metadata = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     line = next(l for l in metadata.splitlines() if '"tesserocr' in l)
-    requirement = Requirement(line.strip().strip(",").strip('"'))
-    marker = requirement.marker
+    return Requirement(line.strip().strip(",").strip('"'))
 
-    def installs(platform: str, machine: str, release: str) -> bool:
-        return marker.evaluate({"sys_platform": platform, "platform_machine": machine, "platform_release": release})
 
-    assert installs("linux", "x86_64", "6.8.0-generic") and installs("linux", "aarch64", "6.8.0")
-    assert installs("win32", "AMD64", "11")
-    assert not installs("win32", "ARM64", "11")  # no Windows ARM64 wheel
-    assert installs("darwin", "arm64", "24.1.0") and installs("darwin", "x86_64", "25.0.0")
-    assert not installs("darwin", "arm64", "23.6.0")  # macOS wheels are tagged macosx_15_0
+@pytest.mark.parametrize(
+    ("platform", "machine", "release", "expected"),
+    [
+        ("linux", "x86_64", "7.0.0-1020-azure", True),
+        ("linux", "x86_64", "6.8.0-45-generic", True),
+        ("linux", "x86_64", "5.15.153.1-microsoft-standard-WSL2", True),
+        ("linux", "aarch64", "6.8.0-45-generic", True),
+        ("darwin", "arm64", "24.1.0", True),
+        ("darwin", "x86_64", "25.0.0", True),
+        ("win32", "AMD64", "11", True),
+        ("win32", "ARM64", "11", False),  # no Windows ARM64 wheel
+    ],
+)
+def test_declared_dependency_marker_on_realistic_environments(platform, machine, release, expected):
+    from packaging.markers import default_environment
+
+    requirement = _tesserocr_requirement()
+    environment = default_environment()
+    environment.update(
+        {"sys_platform": platform, "platform_machine": machine, "platform_release": release, "platform_version": release}
+    )
+    assert requirement.marker.evaluate(environment) is expected
     assert str(requirement.specifier) == ">=2.13"
+
+
+def test_no_dependency_marker_mentions_platform_release_or_version():
+    import tomllib
+
+    data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    requirements = list(data["project"].get("dependencies", []))
+    for group in data["project"].get("optional-dependencies", {}).values():
+        requirements += group
+    for group in data.get("dependency-groups", {}).values():
+        requirements += [r for r in group if isinstance(r, str)]
+    requirements += data.get("build-system", {}).get("requires", [])
+    assert any("tesserocr" in r for r in requirements)
+    for requirement in requirements:
+        marker = requirement.partition(";")[2]
+        assert "platform_release" not in marker and "platform_version" not in marker, requirement

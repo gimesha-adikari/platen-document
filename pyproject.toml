@@ -29,7 +29,7 @@ dependencies = [
     # Bundled-libtesseract OCR binding. No wheel exists for Windows ARM64, and
     # the macOS wheels need macOS 15+ (Darwin 24+); the SDK falls back to the
     # system Tesseract adapter on those platforms instead of failing to install.
-    "tesserocr>=2.13; (sys_platform != 'win32' or platform_machine != 'ARM64') and (sys_platform != 'darwin' or platform_release >= '24')",
+    "tesserocr>=2.13; sys_platform != 'win32' or platform_machine != 'ARM64'",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
