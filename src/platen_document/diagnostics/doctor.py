@@ -8,9 +8,10 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from ..engine.adapters import TesseractAdapter, TesserocrAdapter
-from ..engine.adapters.tesserocr import resolve_tessdata, tesserocr_status
+from ..engine.adapters import EngineAvailability, TesseractAdapter, TesserocrAdapter
+from ..engine.adapters.tesserocr import packaged_tessdata_dir, resolve_tessdata, tesserocr_status
 from ..engine.language_catalog import get_installed_tesseract_languages
+from ..engine.routing import OCR_ENGINE_BUNDLED, OCR_ENGINE_SYSTEM, normalize_ocr_engine
 
 
 def _package_version(name: str) -> str | None:
@@ -57,19 +58,52 @@ def build_doctor_report(config: Any) -> dict[str, object]:
     )
     availability = adapter.availability()
     data_dir = adapter._data_dir()
-    bundled = TesserocrAdapter("eng", tessdata_dir=getattr(config, "tessdata_dir", None))
-    bundled_availability = bundled.availability()
-    bundled_status = tesserocr_status()
+    mode = normalize_ocr_engine(getattr(config, "ocr_engine", "auto"))
     bundled_data = resolve_tessdata(("eng",), getattr(config, "tessdata_dir", None))
     bundled_dir = bundled_data.single_dir
     system_ready = bool(binary and availability.available)
-    if bundled_availability.available:
-        active, active_reason = "tesserocr_v2", "bundled libtesseract (tesserocr) is importable and eng data is present"
-    elif system_ready:
-        active, active_reason = "tesseract_v2", f"tesserocr unavailable ({bundled_availability.reason}); using system Tesseract"
+    if mode == OCR_ENGINE_SYSTEM:
+        # Never construct the bundled adapter or import tesserocr in system mode.
+        not_probed = "not probed: ocr_engine='system'"
+        bundled_availability = EngineAvailability(False, not_probed)
+        packaged = packaged_tessdata_dir()
+        bundled_report_status = {
+            "package_version": None,
+            "tesseract_version": None,
+            "packaged_tessdata_dir": str(packaged),
+            "packaged_languages": sorted(path.stem for path in packaged.glob("*.traineddata")) if packaged.is_dir() else [],
+        }
+        preference_order = ["tesseract_v2"]
+        if system_ready:
+            active, active_reason = "tesseract_v2", "ocr_engine='system': using the system Tesseract binary"
+        else:
+            active = None
+            active_reason = f"ocr_engine='system': system tesseract: {availability.reason or 'binary not found'}"
     else:
-        active = None
-        active_reason = f"tesserocr: {bundled_availability.reason}; system tesseract: {availability.reason or 'binary not found'}"
+        bundled = TesserocrAdapter("eng", tessdata_dir=getattr(config, "tessdata_dir", None))
+        bundled_availability = bundled.availability()
+        bundled_status = tesserocr_status()
+        bundled_report_status = {
+            "package_version": bundled_status.version,
+            "tesseract_version": bundled_status.tesseract_version,
+            "packaged_tessdata_dir": bundled_status.packaged_tessdata_dir,
+            "packaged_languages": list(bundled_status.packaged_languages),
+        }
+        if mode == OCR_ENGINE_BUNDLED:
+            preference_order = ["tesserocr_v2"]
+            if bundled_availability.available:
+                active, active_reason = "tesserocr_v2", "ocr_engine='bundled': bundled libtesseract (tesserocr) is importable and eng data is present"
+            else:
+                active, active_reason = None, f"ocr_engine='bundled': tesserocr: {bundled_availability.reason}"
+        else:
+            preference_order = ["tesserocr_v2", "tesseract_v2"]
+            if bundled_availability.available:
+                active, active_reason = "tesserocr_v2", "bundled libtesseract (tesserocr) is importable and eng data is present"
+            elif system_ready:
+                active, active_reason = "tesseract_v2", f"tesserocr unavailable ({bundled_availability.reason}); using system Tesseract"
+            else:
+                active = None
+                active_reason = f"tesserocr: {bundled_availability.reason}; system tesseract: {availability.reason or 'binary not found'}"
     return {
         "package": {
             "name": "platen-document",
@@ -77,18 +111,19 @@ def build_doctor_report(config: Any) -> dict[str, object]:
             "python": __import__("sys").version.split()[0],
         },
         "ocr_engine": {
+            "mode": mode,
             "active": active,
-            "preference_order": ["tesserocr_v2", "tesseract_v2"],
+            "preference_order": preference_order,
             "reason": active_reason,
         },
         "tesserocr": {
             "available": bundled_availability.available,
-            "package_version": bundled_status.version,
-            "tesseract_version": bundled_status.tesseract_version,
+            "package_version": bundled_report_status["package_version"],
+            "tesseract_version": bundled_report_status["tesseract_version"],
             "tessdata_dir": str(bundled_dir) if bundled_dir else None,
             "tessdata_source": bundled_data.source,
-            "packaged_tessdata_dir": bundled_status.packaged_tessdata_dir,
-            "packaged_languages": list(bundled_status.packaged_languages),
+            "packaged_tessdata_dir": bundled_report_status["packaged_tessdata_dir"],
+            "packaged_languages": bundled_report_status["packaged_languages"],
             "orientation_data_present": bundled_data.orientation_present,
             "eng_ready": bundled_availability.available,
             "availability_reason": bundled_availability.reason,

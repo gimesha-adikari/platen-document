@@ -686,6 +686,7 @@ def apply_ocr_markup(
     progress_callback: Callable[[int, int], None] | None = None,
     max_raster_pixels: int | None = None,
     result: DocumentResult | None = None,
+    ocr_engine: str = "auto",
 ) -> MarkupExecutionResult:
     """Run canonical OCR once (or reuse ``result``), resolve all matches, then annotate the PDF.
 
@@ -702,7 +703,7 @@ def apply_ocr_markup(
         if len(result.pages) != result.source.page_count:
             raise ValueError("provided DocumentResult must contain every page of the input PDF")
     else:
-        worker = OCRV2Worker(route_policy=RoutePolicy(preferred_engine="tesseract_v2", fallback_engine="tesseract_v2"), max_raster_pixels=max_raster_pixels)
+        worker = OCRV2Worker(route_policy=RoutePolicy(preferred_engine="tesseract_v2", fallback_engine="tesseract_v2"), max_raster_pixels=max_raster_pixels, ocr_engine=ocr_engine)
         result = worker.process_document(
             input_path,
             language=language,

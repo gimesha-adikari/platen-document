@@ -27,12 +27,20 @@ from .contracts import (
     SourceMetadata,
     UnnormalizedPageOutput,
 )
-from .errors import ConfigurationError, RasterAdmissionError, LanguageDetectionUncertainError, OCRCancellationError, OCRTimeoutError
+from .errors import ConfigurationError, EngineUnavailableError, RasterAdmissionError, LanguageDetectionUncertainError, OCRCancellationError, OCRTimeoutError
 from .geometry import RasterPreparer, page_geometry_from_pdf, effective_raster_limit, raster_policy
 from .language_policy import FusedLanguageDetector, LanguageDecisionStatus, OCRLanguageMode, OCRLanguagePolicy
 from .native import NativeDecision, NativeExtractor, NativeValidator
 from .normalization import normalize_page_output
-from .routing import OCRRouter, RoutePolicy
+from .routing import (
+    OCR_ENGINE_AUTO,
+    OCR_ENGINE_BUNDLED,
+    OCR_ENGINE_SYSTEM,
+    OCRRouter,
+    RoutePolicy,
+    normalize_ocr_engine,
+    ocr_engine_hint,
+)
 from .telemetry import emit
 from .validation import OCRProfile, validate_document
 
@@ -60,21 +68,21 @@ class OCRV2Worker:
         max_raster_pixels: int | None = None,
         table_aware_ocr: bool = False,
         max_parallel_pages: int = 1,
+        ocr_engine: str = OCR_ENGINE_AUTO,
     ) -> None:
         if isinstance(max_parallel_pages, bool) or not isinstance(max_parallel_pages, int) or max_parallel_pages < 1:
             raise ConfigurationError("max_parallel_pages must be a positive integer")
         # Opt-in: Tesseract recognition of independent pages may overlap, never
         # beyond the global Tesseract concurrency limit. 1 keeps the serial path.
         self.max_parallel_pages = max_parallel_pages
-        self.adapters = dict(adapters or {
-            "tesserocr_v2": TesserocrAdapter("eng", table_aware_ocr=table_aware_ocr),
-            "tesseract_v2": TesseractAdapter("eng", table_aware_ocr=table_aware_ocr),
-            "ppocrv6_medium_v2": PPOCRv6MediumAdapter(),
-        })
+        # ``ocr_engine`` only shapes the default adapter set (and error hints);
+        # explicitly supplied adapters are used as given.
+        self.ocr_engine = normalize_ocr_engine(ocr_engine)
+        self.adapters = dict(adapters or default_ocr_adapters(self.ocr_engine, table_aware_ocr=table_aware_ocr))
         self.raster_preparer = raster_preparer or RasterPreparer(200)
         self.native_extractor = native_extractor or NativeExtractor()
         self.native_validator = native_validator or NativeValidator()
-        self.router = OCRRouter(self.adapters, route_policy)
+        self.router = OCRRouter(self.adapters, route_policy, ocr_engine=self.ocr_engine)
         self.max_raster_pixels = effective_raster_limit(max_raster_pixels)
         self.table_aware_ocr = table_aware_ocr
 
@@ -327,6 +335,14 @@ class OCRV2Worker:
                             page_policy = policy
                             detection = None
                             if policy.mode is OCRLanguageMode.AUTO:
+                                if self.ocr_engine == OCR_ENGINE_BUNDLED:
+                                    # AUTO language detection probes with the system
+                                    # Tesseract binary; 'bundled' must not run it.
+                                    raise EngineUnavailableError(
+                                        "automatic language detection needs the system Tesseract binary, "
+                                        "which ocr_engine='bundled' does not use; pass explicit languages. "
+                                        + ocr_engine_hint(OCR_ENGINE_BUNDLED)
+                                    )
                                 from .language_catalog import get_installed_tesseract_languages
 
                                 installed = tuple(code for code in get_installed_tesseract_languages() if code in {"eng", "sin", "tam"})
@@ -447,6 +463,23 @@ class OCRV2Worker:
         capabilities = frozenset(capability for page in pages for capability in page.capabilities)
         result = DocumentResult(schema_version="ocr_v2.1", result_id=str(uuid.uuid4()), source=source, pages=tuple(pages), capabilities=capabilities, provenance=tuple({item.producer_id: item for item in provenance}.values()))
         return validate_document(result, profile) if requested_page_indices is None else result
+
+
+def default_ocr_adapters(ocr_engine: str = OCR_ENGINE_AUTO, *, table_aware_ocr: bool = False) -> dict[str, EngineAdapter]:
+    """The worker's default adapter set for one ``ocr_engine`` mode.
+
+    ``system`` never constructs :class:`TesserocrAdapter` (the 0.1.11 set);
+    ``bundled`` omits the system :class:`TesseractAdapter`; ``auto`` is the
+    0.2.0 set with both.
+    """
+    mode = normalize_ocr_engine(ocr_engine)
+    adapters: dict[str, EngineAdapter] = {}
+    if mode != OCR_ENGINE_SYSTEM:
+        adapters["tesserocr_v2"] = TesserocrAdapter("eng", table_aware_ocr=table_aware_ocr)
+    if mode != OCR_ENGINE_BUNDLED:
+        adapters["tesseract_v2"] = TesseractAdapter("eng", table_aware_ocr=table_aware_ocr)
+    adapters["ppocrv6_medium_v2"] = PPOCRv6MediumAdapter()
+    return adapters
 
 
 @dataclass
