@@ -27,3 +27,32 @@ platen-document depends on third-party packages (for example PyMuPDF, which
 is available under the AGPL-3.0 or a commercial licence from Artifex). Each
 dependency is distributed under its own licence. This file does not change
 the terms of any third-party licence.
+
+Bundled OCR language data
+-------------------------
+
+The wheel and source distribution include two Tesseract language data files
+in src/platen_document/_data/tessdata/ (installed as
+platen_document/_data/tessdata/):
+
+  eng.traineddata   English, "fast" integer LSTM model
+  osd.traineddata   orientation and script detection
+
+Both are unmodified copies from the tessdata_fast project:
+
+  Source:     https://github.com/tesseract-ocr/tessdata_fast
+  Revision:   87416418657359cb625c412a48b6e1d6d41c29bd (2024-08-01)
+  Licence:    Apache License, Version 2.0 (the upstream LICENSE file is kept
+              next to the data as _data/tessdata/LICENSE)
+  SHA-256:    eng.traineddata
+                7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2
+              osd.traineddata
+                9cf5d576fcc47564f11265841e5ca839001e7e6f38ff7f7aacf46d15a96b00ff
+
+These files remain under the Apache License 2.0. They are separate data
+files, not part of the AGPL-licensed platen-document code. See
+src/platen_document/_data/tessdata/README for details.
+
+The tesserocr dependency (MIT) installs wheels that bundle the Tesseract OCR
+engine and the Leptonica library (both Apache-2.0 / BSD-style licences); their
+notices ship inside the tesserocr distribution.

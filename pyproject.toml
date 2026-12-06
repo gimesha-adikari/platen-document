@@ -8,7 +8,12 @@ version = "0.1.11"
 description = "Standalone local document-processing SDK extracted from PDFNest OCR V2"
 readme = "README.md"
 license = "AGPL-3.0-or-later"
-license-files = ["LICENSE", "LICENSE-APACHE-2.0", "NOTICE"]
+license-files = [
+    "LICENSE",
+    "LICENSE-APACHE-2.0",
+    "NOTICE",
+    "src/platen_document/_data/tessdata/LICENSE",
+]
 authors = [
     { name = "Gimesha Nirmal", email = "gimeshaadikari23@gmail.com" },
 ]
@@ -17,6 +22,10 @@ dependencies = [
     "pymupdf>=1.28.0",
     "Pillow>=12.3.0",
     "pdfplumber>=0.11.10",
+    # Bundled-libtesseract OCR binding. No wheel exists for Windows ARM64, and
+    # the macOS wheels need macOS 15+ (Darwin 24+); the SDK falls back to the
+    # system Tesseract adapter on those platforms instead of failing to install.
+    "tesserocr>=2.13; (sys_platform != 'win32' or platform_machine != 'ARM64') and (sys_platform != 'darwin' or platform_release >= '24')",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -50,6 +59,9 @@ package-dir = {"" = "src"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+platen_document = ["_data/tessdata/*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

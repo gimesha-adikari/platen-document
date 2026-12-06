@@ -1,0 +1,34 @@
+Bundled Tesseract language data
+================================
+
+Files
+-----
+eng.traineddata   English, tessdata_fast (integer LSTM) model
+osd.traineddata   Orientation and script detection (used for page rotation)
+LICENSE           Upstream Apache License 2.0 text (copied verbatim)
+
+Provenance
+----------
+Source repository : https://github.com/tesseract-ocr/tessdata_fast
+Revision          : 87416418657359cb625c412a48b6e1d6d41c29bd
+                    (committed 2024-08-01, "Mention Tesseract 5 too"; the
+                    repository HEAD when the files were fetched on 2026-12-06)
+Download URLs     : https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/87416418657359cb625c412a48b6e1d6d41c29bd/<file>
+Licence           : Apache-2.0 (reported by the GitHub licence API for the
+                    upstream repository, and the LICENSE file below)
+
+SHA-256
+-------
+7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2  eng.traineddata   (4113088 bytes)
+9cf5d576fcc47564f11265841e5ca839001e7e6f38ff7f7aacf46d15a96b00ff  osd.traineddata   (10562727 bytes)
+cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30  LICENSE           (11358 bytes)
+
+The files are unmodified. tests/test_tesserocr_engine.py checks the hashes
+above against the files in the repository and in the built wheel.
+
+Adding languages
+----------------
+Do not add files here. Put extra <lang>.traineddata files in any directory and
+point PLATEN_DOCUMENT_TESSDATA_DIR (or TESSDATA_PREFIX) at it. Files found
+there take precedence over these; eng and osd are still taken from here when
+the directory does not contain them. See docs/ocr-engines.md.
