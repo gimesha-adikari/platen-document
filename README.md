@@ -40,9 +40,19 @@ Install the SDK from PyPI:
 pip install platen-document
 ```
 
-### System dependency
+### OCR engine
 
-OCR features require a local **Tesseract OCR** installation.
+English OCR works out of the box: `pip install platen-document` installs the
+[`tesserocr`](https://pypi.org/project/tesserocr/) wheel (which bundles the
+Tesseract engine) and the package ships the English and orientation language
+data, so no system package and no download is needed.
+
+A system **Tesseract OCR** installation is only needed when
+
+- your platform has no `tesserocr` wheel (for example Windows ARM64 or macOS
+  older than 15; the SDK then uses the system Tesseract automatically), or
+- you want extra languages through the system packages, or use `AUTO`
+  language detection.
 
 On Ubuntu/Debian:
 
@@ -51,7 +61,10 @@ sudo apt update
 sudo apt install tesseract-ocr
 ```
 
-Additional Tesseract language packs can be installed separately when needed.
+Additional languages for the bundled engine are supplied through
+`PLATEN_DOCUMENT_TESSDATA_DIR` or `TESSDATA_PREFIX`. See
+[docs/ocr-engines.md](docs/ocr-engines.md) for engine selection, languages and
+the platform support table.
 
 Verify the SDK and your local OCR environment:
 
@@ -324,8 +337,9 @@ retain their existing visible-space behavior.
 
 Python dependencies are declared in `pyproject.toml`.
 
-The SDK discovers the local Tesseract executable, tessdata directory, and
-installed language packs.
+The SDK uses the bundled `tesserocr` engine and its packaged English data when
+available, and otherwise discovers the local Tesseract executable, tessdata
+directory, and installed language packs.
 
 It does **not** install operating-system packages or download OCR models.
 
@@ -552,7 +566,7 @@ limits, typed rejection behavior, compatibility changes and remaining native
 isolation requirements in the proposed 0.1.9 patch.
 
 - Python 3.12+
-- Tesseract OCR
+- tesserocr (installed automatically; system Tesseract OCR is optional, see above)
 - PyMuPDF
 - Pillow
 - pdfplumber
