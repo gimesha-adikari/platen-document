@@ -634,17 +634,6 @@ class Document:
                         else:
                             _write_mixed_searchable(processor, source, result, native, target, control)
                     except RenderingNotEligibleError as exc:
-                        rotated = [
-                            mapping[page.page_index] + 1
-                            for page, is_native in zip(result.pages, native, strict=True)
-                            if not is_native and page.geometry.rotation % 360
-                        ]
-                        if exc.reason_code == "READING_ORDER_MISMATCH" and rotated:
-                            raise NotSupported(
-                                f"scanned page(s) {', '.join(map(str, rotated))} carry a /Rotate page attribute, "
-                                "which the searchable-PDF renderer does not support yet",
-                                hint="Select the other pages with pages=..., or use the text with doc.text.",
-                            ) from exc
                         if exc.reason_code != "SOURCE_IMAGE_MISSING":
                             raise
                         raise NotSupported(

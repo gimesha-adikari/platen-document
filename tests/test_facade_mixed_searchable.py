@@ -108,14 +108,18 @@ def test_mixed_document_with_rotated_scans(sources, tmp_path):
     assert "Invoice 1001" in texts[0] and "committee" in texts[1] and "committee" in texts[2] and "Third page" in texts[3]
 
 
-def test_rotate_attribute_on_scanned_page_is_typed_not_supported(sources, tmp_path, monkeypatch):
+def test_rotate_attribute_on_scanned_page_is_rendered(sources, tmp_path, monkeypatch):
+    # Until 0.2.1 a scanned page with /Rotate raised NotSupported. 0.2.2 writes the
+    # invisible text layer in the page's displayed orientation instead.
     scratch = _private_tempdir(monkeypatch, tmp_path)
     target = tmp_path / "rot.pdf"
     with pd.open(sources["mixed_rotate_attr"]) as doc:
-        with pytest.raises(pd.NotSupported, match="/Rotate"):
-            doc.searchable(target)
+        assert doc.searchable(target).ocr_pages == (2,)
         assert doc.searchable(tmp_path / "text-only.pdf", pages=[1]).ocr_pages == ()
-    assert not target.exists() and list(scratch.iterdir()) == []
+    assert _geometry(target) == _geometry(sources["mixed_rotate_attr"])
+    texts = _page_texts_pdfium(target)
+    assert "Invoice 1001" in texts[0] and "committee" in texts[1]
+    assert list(scratch.iterdir()) == []
 
 
 def test_all_scanned_path_is_unchanged(sources, tmp_path, monkeypatch):
