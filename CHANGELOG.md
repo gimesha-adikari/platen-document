@@ -1,5 +1,68 @@
 # Changelog
 
+## 0.2.2
+
+### Added
+
+- **`password=` on the structured and Markdown paths.**
+  `DocumentProcessor.extract_document`, `to_markdown` (when given a path) and
+  `extract_markdown` accept `password=` with the same meaning as
+  `extract_text`: it is ignored for unencrypted files and opens encrypted ones.
+  `StructuredDocumentProcessor.process_document` forwards it to OCR and to
+  pdfplumber.
+
+### Changed
+
+- **Typed password errors in the advanced API.** A missing password raises
+  `PasswordRequired`, a rejected one `WrongPassword`, from `extract_text`,
+  `extract_document`, the Markdown methods and `apply_markup_regions`. Both
+  classes now also subclass `ValueError` and keep the words "PDF password
+  authentication failed" in their message, so existing `except ValueError`
+  handlers keep working. The internal error is kept as `__cause__`.
+- **Markdown lists.** Blocks whose lines start with list markers (`•`, `▪`,
+  `-`, `*`, `1.`, `1)`, `a)`) are split into paragraphs and lists with one item
+  per marker. Items merged on one line (`• A • B • C`, `1. A 2. B 3. C`) are
+  split, both when the result is built and when it is rendered. Numbers,
+  hyphens and references inside prose (`Section 2.`) are not split.
+- **Markdown heading levels.** The existing classifier still decides what is a
+  heading. Levels now follow the rank of the document's heading styles (font
+  size, then weight), starting at the classifier's top level. Documents with a
+  single heading style keep their old levels.
+- **Pipes in Markdown text.** `|` in paragraphs, headings, list items and
+  captions is escaped as `\|`. Tables are written as before.
+- **Structure on scanned pages.** OCR'd pages get heading levels from an
+  estimate of each line's font size (taking letter shapes into account), used
+  only when the OCR confidence is at least 70. Common OCR misreadings of `•`
+  (`¢`, `«`, `°`) are accepted as bullets. On pages that mix a text layer with
+  images, the size estimate is not used. An OCR line that repeats a heading of
+  the text layer takes that heading's level, and other headings keep their
+  levels.
+
+### Fixed
+
+- **Searchable PDFs of scanned pages with a `/Rotate` attribute.** The invisible
+  text layer is written in the page's displayed orientation, so it lines up
+  with the page as shown. The facade no longer raises `NotSupported` for such
+  pages, and the advanced layer no longer fails its reading-order check on
+  them.
+- **Sideways words in searchable PDFs.** Words whose box is much taller than
+  wide (a sideways scan, or an upright scan shown sideways by `/Rotate`) are
+  written along their box. Before, they were written horizontally and could run
+  off the page edge, where they were cut short in the text layer.
+
+### Known limitations
+
+- Searchable PDFs: pages that need OCR but contain no embedded image still
+  raise `NotSupported`. In mixed-document outputs, outlines and document
+  metadata are not carried over.
+- Image regions on pages classified as a suspicious text layer are read by the
+  whole-page OCR pass only. A small amount of text in small pictures can be
+  missed there (measured on private samples: 31 dictionary words over 12
+  pages). See [docs/design/0.2.2.md](docs/design/0.2.2.md).
+- The default OCR language is `eng`, which does not cover Sinhala or Tamil
+  script. For such documents pass `language="eng+sin+tam"` (or
+  `language_mode="auto"`) in the advanced API, or `languages=` in the facade.
+
 ## 0.2.1
 
 ### Added
