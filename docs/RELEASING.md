@@ -9,14 +9,14 @@ dispatching the workflow and PyPI actions are done by the owner.
 > worker's own tests pass against it. 0.2.0 also changes the licence to
 > AGPL-3.0-or-later, so check the worker's licence position before bumping.
 
-## 0. Before you start: the release workflow authorises exactly 0.2.0
+## 0. Before you start: the release workflow authorises exactly 0.2.1
 
 `.github/workflows/release.yml` deliberately allow-lists one version, written as
 a literal in each gate. Both gate scripts and the manifest step fail closed
-unless the version is exactly `0.2.0`, and
-`tests/test_release_workflow_security.py` asserts that `0.2.0` is accepted and
-that every other version (including `0.1.11` and `0.2.1`) is rejected. This
-branch carries that change.
+unless the version is exactly `0.2.1`, and
+`tests/test_release_workflow_security.py` asserts that `0.2.1` is accepted and
+that every other version (including `0.2.0`, `0.1.11`, `0.2.2` and `0.3.0`) is
+rejected. The `feat/ocr-engine-choice` branch carries that change for 0.2.1.
 
 The repeated literal pins are an explicit approval gate, not duplication to
 remove. Do not replace them with a shared constant or derive them from

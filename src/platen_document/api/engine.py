@@ -27,7 +27,14 @@ from ..engine.markup import (
 )
 from ..engine.orchestration import OCRV2Worker
 from ..engine.renderers import SearchablePdfRenderer, TextRenderer
-from ..engine.routing import RoutePolicy
+from ..engine.routing import (
+    OCR_ENGINE_AUTO,
+    OCR_ENGINE_BUNDLED,
+    OCR_ENGINE_ENV_VAR,
+    OCR_ENGINE_SYSTEM,
+    RoutePolicy,
+    normalize_ocr_engine,
+)
 from ..engine.structured import (
     StructuredDocumentProcessor,
     StructuredDocumentResult,
@@ -61,8 +68,22 @@ class EngineConfiguration:
     # concurrency limit (GLOBAL_TESSERACT_CAPACITY in engine/_compat.py,
     # default 2). 1 (default) is the serial path.
     max_parallel_pages: int = 1
+    # Which Tesseract engine serves routes that name Tesseract:
+    #   "auto"    (default) the 0.2.0 behaviour: bundled tesserocr first, system
+    #             Tesseract second; PP-OCR still comes first for AUTO/QUALITY/
+    #             GEOMETRY routing when it is installed.
+    #   "bundled" tesserocr only; EngineUnavailable (with a hint) if it cannot load.
+    #   "system"  the system Tesseract binary only, through the hardened
+    #             subprocess runner; tesserocr is never constructed or imported.
+    # Precedence: an explicitly constructed EngineConfiguration always wins; the
+    # PLATEN_DOCUMENT_OCR_ENGINE environment variable is read only by
+    # from_env(), i.e. when no configuration is passed (DocumentProcessor(),
+    # pd.open(path)) and by the CLI -- exactly like the other PLATEN_DOCUMENT_*
+    # settings.
+    ocr_engine: str = OCR_ENGINE_AUTO
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "ocr_engine", normalize_ocr_engine(self.ocr_engine))
         if isinstance(self.max_parallel_pages, bool) or not isinstance(self.max_parallel_pages, int) or self.max_parallel_pages < 1:
             raise ValueError("max_parallel_pages must be a positive integer")
         validate_raster_dpi(self.raster_dpi)
@@ -85,6 +106,12 @@ class EngineConfiguration:
             parallel = int(parallel_raw) if parallel_raw is not None else 1
         except ValueError as exc:
             raise ValueError("PLATEN_DOCUMENT_MAX_PARALLEL_PAGES must be a positive integer") from exc
+        engine_raw = os.getenv(OCR_ENGINE_ENV_VAR)
+        ocr_engine = (
+            normalize_ocr_engine(engine_raw, source=OCR_ENGINE_ENV_VAR)
+            if engine_raw is not None and engine_raw.strip()
+            else OCR_ENGINE_AUTO
+        )
         return cls(
             tesseract_binary=os.getenv("TESSERACT_BINARY") or None,
             tessdata_dir=os.getenv("TESSDATA_PREFIX") or None,
@@ -93,6 +120,7 @@ class EngineConfiguration:
             max_raster_pixels=max_pixels,
             structured_max_raster_pixels=structured_pixels,
             max_parallel_pages=parallel,
+            ocr_engine=ocr_engine,
         )
 
 
@@ -147,24 +175,26 @@ class DocumentProcessor:
         *,
         table_aware_ocr: bool = False,
     ) -> OCRV2Worker:
-        tesseract = TesseractAdapter(
-            "eng",
-            timeout=self.config.tesseract_timeout,
-            tessdata_dir=self.config.tessdata_dir,
-            tesseract_binary=self.config.tesseract_binary,
-            table_aware_ocr=table_aware_ocr,
-        )
+        mode = self.config.ocr_engine
+        adapters: dict[str, object] = {}
+        if mode != OCR_ENGINE_SYSTEM:
+            adapters["tesserocr_v2"] = TesserocrAdapter(
+                "eng",
+                timeout=self.config.tesseract_timeout,
+                tessdata_dir=self.config.tessdata_dir,
+                table_aware_ocr=table_aware_ocr,
+            )
+        if mode != OCR_ENGINE_BUNDLED:
+            adapters["tesseract_v2"] = TesseractAdapter(
+                "eng",
+                timeout=self.config.tesseract_timeout,
+                tessdata_dir=self.config.tessdata_dir,
+                tesseract_binary=self.config.tesseract_binary,
+                table_aware_ocr=table_aware_ocr,
+            )
+        adapters["ppocrv6_medium_v2"] = PPOCRv6MediumAdapter()
         return OCRV2Worker(
-            adapters={
-                "tesserocr_v2": TesserocrAdapter(
-                    "eng",
-                    timeout=self.config.tesseract_timeout,
-                    tessdata_dir=self.config.tessdata_dir,
-                    table_aware_ocr=table_aware_ocr,
-                ),
-                "tesseract_v2": tesseract,
-                "ppocrv6_medium_v2": PPOCRv6MediumAdapter(),
-            },
+            adapters=adapters,
             raster_preparer=RasterPreparer(
                 self.config.raster_dpi,
                 dpi_metadata_policy=self.config.raster_dpi_metadata_policy,
@@ -173,6 +203,7 @@ class DocumentProcessor:
             max_raster_pixels=max_raster_pixels,
             table_aware_ocr=table_aware_ocr,
             max_parallel_pages=self.config.max_parallel_pages,
+            ocr_engine=mode,
         )
 
     def extract_text(
@@ -352,6 +383,7 @@ class DocumentProcessor:
             progress_callback=progress_callback,
             max_raster_pixels=getattr(getattr(self, "config", None), "max_raster_pixels", None),
             result=result,
+            ocr_engine=getattr(getattr(self, "config", None), "ocr_engine", OCR_ENGINE_AUTO),
         )
 
     def apply_markup_regions(

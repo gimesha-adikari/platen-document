@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.2.1
+
+### Added
+
+- **OCR engine choice.** `EngineConfiguration(ocr_engine=...)` selects which
+  Tesseract engine serves routes that use Tesseract:
+  - `"auto"` (default): unchanged 0.2.0 behaviour. The bundled `tesserocr`
+    engine is tried before the system `tesseract` binary, and PP-OCR still comes
+    first for `AUTO`/`QUALITY`/`GEOMETRY` routing when it is installed.
+  - `"system"`: only the system `tesseract` binary, through the hardened
+    subprocess runner, as in 0.1.11. `tesserocr` is never constructed or
+    imported, and results report `tesseract_v2` provenance.
+  - `"bundled"`: only `tesserocr`. If it cannot load, OCR fails with a typed
+    `EngineUnavailable` error that carries a hint, without falling back to the
+    system binary. Automatic language detection (`language="auto"`) is refused
+    in this mode because it probes with the system binary.
+
+  Use it from the facade with `pd.open(path, config=EngineConfiguration(ocr_engine="system"))`.
+  Invalid values raise `ConfigurationError`.
+- **`PLATEN_DOCUMENT_OCR_ENGINE`** environment variable with the same values. It
+  is read by `EngineConfiguration.from_env()`, so it applies when no
+  configuration is passed (`DocumentProcessor()`, `pd.open(path)`) and in the CLI.
+  An explicitly passed `EngineConfiguration` wins, as with the other
+  `PLATEN_DOCUMENT_*` settings.
+- `doctor` and `DocumentProcessor.capabilities()` report the selected mode
+  (`ocr_engine.mode`), the active engine and the preference order for that mode.
+  In `system` mode the `tesserocr` section is reported as not probed.
+
 ## 0.2.0
 
 > **Licence change.** 0.2.0 is the first release under the **GNU Affero General

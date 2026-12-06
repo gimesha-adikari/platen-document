@@ -144,27 +144,41 @@ def _engine_error(message: str, missing: tuple[str, ...] = ()) -> PlatenError:
 
 
 def _environment_problem(languages: tuple[str, ...], config: "EngineConfiguration") -> PlatenError | None:
-    """Return a typed error when no Tesseract engine can run ``languages``, else None."""
-    from .engine.adapters import TesseractAdapter, TesserocrAdapter
+    """Return a typed error when no Tesseract engine can run ``languages``, else None.
 
+    Only the engines that ``config.ocr_engine`` allows are probed: ``system``
+    never constructs the bundled adapter, ``bundled`` never probes the binary.
+    """
+    from .engine.adapters import TesseractAdapter
+    from .engine.routing import OCR_ENGINE_BUNDLED, OCR_ENGINE_SYSTEM, ocr_engine_hint
+
+    mode = getattr(config, "ocr_engine", "auto")
     expression = "+".join(languages)
     reasons: list[str] = []
-    bundled = TesserocrAdapter(expression, tessdata_dir=config.tessdata_dir).availability()
-    if bundled.available:
-        return None
-    reasons.append(f"bundled engine: {bundled.reason}")
-    system = TesseractAdapter(
-        expression, tessdata_dir=config.tessdata_dir, tesseract_binary=config.tesseract_binary,
-    ).availability()
-    if system.available:
-        return None
-    reasons.append(f"system tesseract: {system.reason}")
-    from .engine.adapters.tesserocr import resolve_tessdata
+    if mode != OCR_ENGINE_SYSTEM:
+        from .engine.adapters import TesserocrAdapter
 
-    missing = resolve_tessdata(languages, config.tessdata_dir).missing
+        bundled = TesserocrAdapter(expression, tessdata_dir=config.tessdata_dir).availability()
+        if bundled.available:
+            return None
+        reasons.append(f"bundled engine: {bundled.reason}")
+    if mode != OCR_ENGINE_BUNDLED:
+        system = TesseractAdapter(
+            expression, tessdata_dir=config.tessdata_dir, tesseract_binary=config.tesseract_binary,
+        ).availability()
+        if system.available:
+            return None
+        reasons.append(f"system tesseract: {system.reason}")
     detail = "; ".join(reasons)
-    if missing:
-        return LanguageDataMissing(f"no OCR language data for {', '.join(missing)} ({detail})", missing=tuple(missing))
+    hint = ocr_engine_hint(mode) or None
+    if mode != OCR_ENGINE_SYSTEM:
+        from .engine.adapters.tesserocr import resolve_tessdata
+
+        missing = resolve_tessdata(languages, config.tessdata_dir).missing
+        if missing:
+            return LanguageDataMissing(f"no OCR language data for {', '.join(missing)} ({detail})", missing=tuple(missing))
+    if hint is not None:
+        return EngineUnavailable(f"no OCR engine is usable with ocr_engine={mode!r} ({detail})", hint=hint)
     return EngineUnavailable(f"no OCR engine is usable ({detail})")
 
 

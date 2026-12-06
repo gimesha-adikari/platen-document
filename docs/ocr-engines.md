@@ -18,7 +18,8 @@ not import PyMuPDF. The measurements behind the choice are in
 | `tesserocr_v2` | Bundled libtesseract through `tesserocr` | Nothing for English: the data ships in the wheel |
 | `tesseract_v2` | The system `tesseract` executable (unchanged) | A system Tesseract installation |
 
-Per page that needs OCR, the router takes the first **available** engine:
+Per page that needs OCR, the router takes the first **available** engine. With
+the default `ocr_engine="auto"` (see [Choosing the engine](#choosing-the-engine)):
 
 * `AUTO`, `QUALITY`, `GEOMETRY`: `ppocrv6_medium_v2` (only when installed), then
   `tesserocr_v2`, then `tesseract_v2`.
@@ -42,6 +43,60 @@ Known limits of the selection:
 bundled Tesseract version, the tessdata directory in use, whether it is the
 packaged data (`tessdata_source`: `packaged`, `override` or `mixed`), the
 installed languages and whether orientation data is present.
+
+## Choosing the engine
+
+`EngineConfiguration.ocr_engine` decides which Tesseract engine serves the
+routes above. It does not change whether PP-OCR is tried first.
+
+| `ocr_engine` | Tesseract routes use | When the engine is missing |
+|---|---|---|
+| `"auto"` (default) | `tesserocr_v2`, then `tesseract_v2` (the 0.2.0 order above) | the next engine is tried; the error lists every engine's reason |
+| `"system"` | `tesseract_v2` only. `tesserocr` is never constructed or imported | `EngineUnavailable` with a hint to install `tesseract` or set `TESSERACT_BINARY` |
+| `"bundled"` | `tesserocr_v2` only. The system binary is never run | `EngineUnavailable` with a hint to choose `"system"` or `"auto"` |
+
+```python
+import platen_document as pd
+from platen_document import DocumentProcessor, EngineConfiguration
+
+config = EngineConfiguration(ocr_engine="system")
+with pd.open("scan.pdf", config=config) as document:
+    print(document.text)
+
+DocumentProcessor(config).extract_text("scan.pdf")
+```
+
+Or set the environment variable:
+
+```bash
+PLATEN_DOCUMENT_OCR_ENGINE=system platen-document doctor
+```
+
+**Precedence.** An `EngineConfiguration` that you construct and pass is used as
+given, and its `ocr_engine` (default `"auto"`) wins. `PLATEN_DOCUMENT_OCR_ENGINE`
+is read only by `EngineConfiguration.from_env()`, which runs when no
+configuration is passed (`DocumentProcessor()`, `pd.open(path)`) and in the CLI.
+The other `PLATEN_DOCUMENT_*` settings work the same way. To combine the
+variable with your own settings, start from `EngineConfiguration.from_env()` and
+`dataclasses.replace` it. Values are case-insensitive. Anything other than
+`auto`, `bundled` or `system` raises `ConfigurationError` (a `ValueError`), whether
+it comes from the argument or from the variable. An empty variable means `auto`.
+
+When to use which:
+
+* **`system`**: you need your installed Tesseract languages or version, or
+  `tesseract_v2` provenance (for example to match results from 0.1.11), or a
+  process-isolated, hardened OCR subprocess. The selection and the special cases
+  are those of 0.1.11.
+* **`bundled`**: you want to be sure the system binary is never run. `language="auto"`
+  is refused in this mode because AUTO language detection probes with the system
+  binary. Pass explicit languages instead.
+* **`auto`**: everything else.
+
+`doctor` / `capabilities()` report `ocr_engine.mode`, `ocr_engine.active` (the
+engine Tesseract routes will use, or `null`), and `ocr_engine.preference_order`
+for the selected mode. In `system` mode the `tesserocr` section is reported as
+not probed, so `doctor` itself does not import `tesserocr`.
 
 ## Page segmentation and rotation
 
