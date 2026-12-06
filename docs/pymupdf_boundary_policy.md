@@ -23,4 +23,9 @@ not changed by this policy.
 6. **Do not widen the dependency surface.** No new PyMuPDF-only behaviour in
    the public API, output provenance or error classes.
 
+Version cap: the dependency is pinned to `pymupdf>=1.28.0,<2`. PyMuPDF 2.x
+pulls in onnxruntime, numpy and networkx (about 350 MB per environment, and
+onnxruntime has no Intel-Mac wheel) and is untested with this SDK, including
+the `pd.open` facade. Lift the cap only after the full suite passes on 2.x.
+
 This policy is a development rule, not a legal statement.
