@@ -313,6 +313,27 @@ def test_mixed_page_ocr_headings_only_repeat_native_headings() -> None:
     assert headings == [(1, "Quarterly Highlights")]
 
 
+def test_mixed_page_keeps_other_heading_levels_when_one_native_heading_matches() -> None:
+    # One OCR line repeating a native heading must not push the page's other
+    # headings below it (found on a private sample: the document lost its H1s).
+    page = _ocr_page([
+        ("REVIEW SUMMARY", 60, 14),
+        ("The little text that this tidy list held back", 100, 11),
+        ("All that the third held still felt light", 115, 11),
+        ("Quarterly Highlights", 150, 11),
+        ("Kits that held the old label felt light too", 170, 11),
+        ("NEXT STEPS", 210, 14),
+        ("The final bits that this last list holds", 230, 11),
+    ])
+
+    def headings(levels):
+        elements = _ocr_structured_elements(page, native_heading_levels=levels)
+        return [(element.level, element.text) for element in elements if element.type is StructuredElementType.HEADING]
+
+    assert headings({}) == [(2, "REVIEW SUMMARY"), (2, "NEXT STEPS")]
+    assert headings({"quarterly highlights": 2}) == [(2, "REVIEW SUMMARY"), (2, "Quarterly Highlights"), (2, "NEXT STEPS")]
+
+
 # -- generated fixtures through the public API ------------------------------------------------
 
 @pytest.fixture(scope="module")

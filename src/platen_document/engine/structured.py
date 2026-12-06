@@ -1143,12 +1143,19 @@ def _ocr_structured_elements(
             if line.line_id not in table_line_ids
             and (key := _normalized_heading_text(line.text)) in native_heading_levels
         }
-    if size_levels:
+    if size_levels and native_heading_levels is None:
+        # Scanned page: size levels are the page's evidence, so headings only
+        # the old heuristic found go below them.
         deepest = max(size_levels.values())
         heading_levels = {
             line_id: size_levels.get(line_id) or (min(6, max(level, deepest + 1)) if level else None)
             for line_id, level in heading_levels.items()
         }
+    elif size_levels:
+        # MIXED page: lines repeating a native heading take its ranked level;
+        # the other headings keep their levels (one matched heading says
+        # nothing about the rest of the page).
+        heading_levels = {line_id: size_levels.get(line_id) or level for line_id, level in heading_levels.items()}
     elements: list[StructuredElement] = []
     current: list[_OCRLayoutLine] = []
 
