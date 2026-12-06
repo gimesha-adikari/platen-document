@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import os
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Mapping, Sequence
+from typing import Callable, Iterator, Mapping, Sequence
 
 from ..diagnostics.doctor import build_doctor_report
 from ..engine.adapters import PPOCRv6MediumAdapter, TesseractAdapter, TesserocrAdapter
@@ -43,6 +44,27 @@ from ..engine.structured import (
 )
 from ..engine.validation import OCRProfile
 from ..engine.contracts import DocumentResult
+from ..engine.errors import PDFPasswordError
+from ..errors import PasswordRequired, WrongPassword
+
+
+@contextmanager
+def _typed_password_errors() -> Iterator[None]:
+    """Turn the engine's ``PDFPasswordError`` into the public typed errors.
+
+    The internal error stays available as ``__cause__``. Both public classes are
+    also ``ValueError`` and keep the "PDF password authentication failed"
+    wording, so callers written against the old bare ``ValueError`` still work.
+    """
+    try:
+        yield
+    except PDFPasswordError as exc:
+        if exc.reason == PDFPasswordError.REQUIRED:
+            raise PasswordRequired(
+                "PDF password authentication failed: the PDF is encrypted and no password was given",
+                hint="Pass password='...' to this method.",
+            ) from exc
+        raise WrongPassword("PDF password authentication failed: the password was rejected") from exc
 
 
 @dataclass(frozen=True)
@@ -230,22 +252,27 @@ class DocumentProcessor:
         PDFNest job or storage concerns to the SDK. When ``page_indices`` is
         supplied, only those zero-based pages are processed and the result
         retains the source document's full page count plus original indexes.
+
+        ``password`` opens an encrypted PDF and is ignored for unencrypted
+        files. A missing password raises :class:`PasswordRequired`, a rejected
+        one :class:`WrongPassword` (both are also ``ValueError``).
         """
         selected_policy = _route_policy(routing_policy)
         worker = self._ocr_worker if selected_policy == RoutePolicy() else self._make_worker(self.config.max_raster_pixels, routing_policy)
-        return worker.process_document(
-            pdf_path,
-            password=password,
-            language=language,
-            language_mode=language_mode,
-            languages=languages,
-            language_usage=language_usage,
-            profile=profile,
-            cancellation_check=cancellation_check,
-            page_timeout_seconds=page_timeout_seconds,
-            page_progress_callback=page_progress_callback,
-            page_indices=page_indices,
-        )
+        with _typed_password_errors():
+            return worker.process_document(
+                pdf_path,
+                password=password,
+                language=language,
+                language_mode=language_mode,
+                languages=languages,
+                language_usage=language_usage,
+                profile=profile,
+                cancellation_check=cancellation_check,
+                page_timeout_seconds=page_timeout_seconds,
+                page_progress_callback=page_progress_callback,
+                page_indices=page_indices,
+            )
 
     def extract_document(
         self,
@@ -258,35 +285,46 @@ class DocumentProcessor:
         routing_policy: str = "AUTO",
         cancellation_check: Callable[[], None] | None = None,
         page_progress_callback: Callable[[int, int, object], None] | None = None,
+        password: str | None = None,
     ) -> StructuredDocumentResult:
         """Return the copied canonical structured-document result.
 
         The callbacks are thin lifecycle pass-throughs for application
         consumers.  They keep cancellation and per-page progress outside the
         SDK while preserving the structured processor's existing behavior.
+        ``password`` behaves as in :meth:`extract_text`.
         """
-        return self._structured_processor.process_document(
-            pdf_path,
-            language=language,
-            language_mode=language_mode,
-            languages=languages,
-            language_usage=language_usage,
-            routing_policy=routing_policy,
-            cancellation_check=cancellation_check,
-            page_progress_callback=page_progress_callback,
-        )
+        kwargs: dict[str, object] = {}
+        if password is not None:
+            kwargs["password"] = password
+        with _typed_password_errors():
+            return self._structured_processor.process_document(
+                pdf_path,
+                language=language,
+                language_mode=language_mode,
+                languages=languages,
+                language_usage=language_usage,
+                routing_policy=routing_policy,
+                cancellation_check=cancellation_check,
+                page_progress_callback=page_progress_callback,
+                **kwargs,
+            )
 
     def to_markdown(
         self,
         source_or_result: str | Path | StructuredDocumentResult,
         *,
         emit_page_breaks: bool = True,
+        password: str | None = None,
     ) -> str:
-        """Render a structured result, or extract one from a local PDF first."""
+        """Render a structured result, or extract one from a local PDF first.
+
+        ``password`` is used only when a path is given (see :meth:`extract_text`).
+        """
         result = (
             source_or_result
             if isinstance(source_or_result, StructuredDocumentResult)
-            else self.extract_document(source_or_result)
+            else self.extract_document(source_or_result, password=password)
         )
         return render_structured_markdown(result, emit_page_breaks=emit_page_breaks)
 
@@ -298,14 +336,23 @@ class DocumentProcessor:
         language: str = "eng",
         language_mode: str | None = None,
         languages: Sequence[str] | None = None,
+        password: str | None = None,
     ) -> str:
-        """Convenience alias for structured extraction followed by Markdown."""
-        result = self._structured_processor.process_document(
-            pdf_path,
-            language=language,
-            language_mode=language_mode,
-            languages=languages,
-        )
+        """Convenience alias for structured extraction followed by Markdown.
+
+        ``password`` behaves as in :meth:`extract_text`.
+        """
+        kwargs: dict[str, object] = {}
+        if password is not None:
+            kwargs["password"] = password
+        with _typed_password_errors():
+            result = self._structured_processor.process_document(
+                pdf_path,
+                language=language,
+                language_mode=language_mode,
+                languages=languages,
+                **kwargs,
+            )
         return render_structured_markdown(result, emit_page_breaks=emit_page_breaks)
 
     def make_searchable_pdf(
@@ -442,19 +489,20 @@ class DocumentProcessor:
                 page_indices=affected_page_indices,
             )
             extracted = True
-        return apply_region_markup(
-            input_path,
-            output_path,
-            action=selected_action,
-            regions=selected_regions,
-            mode=selected_mode,
-            result=canonical_result,
-            document_result_reused=reused,
-            extraction_performed=extracted,
-            password=password,
-            cancellation_check=cancellation_check,
-            progress_callback=progress_callback,
-        )
+        with _typed_password_errors():
+            return apply_region_markup(
+                input_path,
+                output_path,
+                action=selected_action,
+                regions=selected_regions,
+                mode=selected_mode,
+                result=canonical_result,
+                document_result_reused=reused,
+                extraction_performed=extracted,
+                password=password,
+                cancellation_check=cancellation_check,
+                progress_callback=progress_callback,
+            )
 
     def render_text(self, result: DocumentResult) -> str:
         """Render validated canonical OCR text without application concerns."""

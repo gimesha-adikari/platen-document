@@ -19,6 +19,38 @@ class EngineUnavailableError(OCRV2Error):
     pass
 
 
+class PDFPasswordError(OCRV2Error, ValueError):
+    """An encrypted PDF could not be opened: no password given, or it was rejected.
+
+    ``reason`` is ``"required"`` or ``"wrong"``. The message keeps the historical
+    "PDF password authentication failed" wording (this is still a ``ValueError``),
+    so callers matching on either keep working; the public API turns it into
+    ``PasswordRequired`` / ``WrongPassword``.
+    """
+
+    REQUIRED = "required"
+    WRONG = "wrong"
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        detail = "no password was given" if reason == self.REQUIRED else "the password was rejected"
+        super().__init__(f"PDF password authentication failed: {detail}")
+
+
+def check_pdf_password(document: object, password: str | None) -> None:
+    """Authenticate an opened PDF handle that exposes ``needs_pass``/``authenticate``.
+
+    Unencrypted documents ignore ``password``; encrypted ones need a password
+    the handle accepts, otherwise :class:`PDFPasswordError` is raised.
+    """
+    if not getattr(document, "needs_pass", False):
+        return
+    if not password:
+        raise PDFPasswordError(PDFPasswordError.REQUIRED)
+    if document.authenticate(password) <= 0:  # type: ignore[attr-defined]
+        raise PDFPasswordError(PDFPasswordError.WRONG)
+
+
 class TessdataMissingError(EngineUnavailableError):
     """Requested Tesseract language data is not available to the bundled engine.
 

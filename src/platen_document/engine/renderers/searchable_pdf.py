@@ -49,6 +49,31 @@ def _font_file_for_text(text: str, cache: dict[str, str | None] | None = None) -
     return resolved
 
 
+def _is_vertical(text: str, box: Any) -> bool:
+    """A multi-letter word whose box is clearly taller than wide runs sideways."""
+    return len(text) > 1 and box.height > box.width * 1.5
+
+
+def _vertical_words_read_up(page_result: Any) -> bool:
+    """Whether sideways words on the page read bottom to top (from reading order)."""
+    up = down = 0
+    previous = None
+    for token_id in page_result.reading_order:
+        box = page_result.tokens_by_id[token_id].bbox
+        same_column = (
+            previous is not None
+            and _is_vertical("..", box)
+            and _is_vertical("..", previous)
+            and min(box.x + box.width, previous.x + previous.width) > max(box.x, previous.x)
+        )
+        if same_column and box.y + box.height <= previous.y + 0.5:
+            up += 1
+        elif same_column and box.y >= previous.y + previous.height - 0.5:
+            down += 1
+        previous = box
+    return up > down
+
+
 class SearchablePdfRenderer:
     """Add an invisible text layer; this class never performs OCR."""
 
@@ -104,6 +129,14 @@ class SearchablePdfRenderer:
                 )
             font_cache: dict[str, str | None] = {}
             for page_result, page in zip(checked.pages, document):
+                # Canonical word boxes are in the displayed (rotated) page
+                # space, while text is written in unrotated page space. For a
+                # page with /Rotate, map each word's baseline origin through the
+                # derotation matrix and turn the text by the same angle, so the
+                # invisible layer lies over the words as they are displayed.
+                rotation = int(page.rotation or 0) % 360
+                derotation = page.derotation_matrix if rotation else None
+                reads_up = _vertical_words_read_up(page_result)
                 emit_searchable_diagnostic(
                     event="RENDER_CHECK",
                     job_id=job_id,
@@ -136,7 +169,25 @@ class SearchablePdfRenderer:
                         # insertions during extraction, losing the canonical
                         # reading-order boundary even though the visible page
                         # is unchanged.
-                        page.insert_text((box.x, box.y + max(1.0, box.height * 0.85)), f"{token.text} ", fontsize=max(1.0, min(12.0, box.height)), render_mode=3, overlay=True, **kwargs)
+                        # A word box much taller than wide is sideways text on the
+                        # displayed page: write it along the box (reading down, or
+                        # up when the page's reading order runs upwards) so it
+                        # stays inside the box instead of running off the page.
+                        angle = 0
+                        size = box.height
+                        origin = (box.x, box.y + max(1.0, box.height * 0.85))
+                        if _is_vertical(token.text, box):
+                            size = box.width
+                            if reads_up:
+                                angle, origin = 90, (box.x + box.width * 0.85, box.y + box.height)
+                            else:
+                                angle, origin = 270, (box.x + box.width * 0.15, box.y)
+                        if derotation is not None:
+                            point = fitz.Point(origin) * derotation
+                            origin = (point.x, point.y)
+                        if (rotation + angle) % 360:
+                            kwargs["rotate"] = (rotation + angle) % 360
+                        page.insert_text(origin, f"{token.text} ", fontsize=max(1.0, min(12.0, size)), render_mode=3, overlay=True, **kwargs)
                     except Exception as exc:
                         raise RenderingNotEligibleError(
                             "invisible text insertion failed for a canonical word",

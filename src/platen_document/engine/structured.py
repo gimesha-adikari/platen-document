@@ -13,7 +13,7 @@ import uuid
 import os
 import re
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -22,11 +22,15 @@ import pymupdf as fitz
 
 from .markdown_support import (
     BULLET_REGEX,
+    LIST_BULLET_GLYPHS,
     NUMBERED_LIST_REGEX,
+    OCR_BULLET_MISREADS,
     calculate_document_base_font_size,
     classify_heading_level,
     is_bold_font,
     is_italic_font,
+    list_marker,
+    split_inline_list_items,
 )
 from .native_tables import extract_table_nodes_from_pdfplumber
 
@@ -40,6 +44,7 @@ from .contracts import (
 from .geometry import PreparedRaster, effective_raster_limit, raster_env_int, raster_policy
 from .orchestration import OCRV2Worker
 from .adapters.tesseract import TesseractAdapter
+from .errors import check_pdf_password
 
 
 STRUCTURED_SCHEMA_VERSION = "ocr_v2_structured_document.v1"
@@ -329,6 +334,10 @@ def _native_elements(page: fitz.Page, page_index: int, base_font_size: float) ->
             continue
         x0, y0, x1, y1 = block["bbox"]
         box = _bbox(x0, y0, x1, y1)
+        segments = _native_list_segments(layout_lines)
+        if segments is not None:
+            elements.extend(_native_segment_elements(segments, page_index, block_index, box, base_font_size))
+            continue
         heading = classify_heading_level(max_size, base_font_size, bold, text, is_isolated=True)
         element_type = StructuredElementType.HEADING if heading else StructuredElementType.PARAGRAPH
         ordered: bool | None = None
@@ -336,7 +345,11 @@ def _native_elements(page: fitz.Page, page_index: int, base_font_size: float) ->
         if BULLET_REGEX.match(text) or NUMBERED_LIST_REGEX.match(text):
             element_type = StructuredElementType.LIST
             ordered = bool(NUMBERED_LIST_REGEX.match(text))
-            data["items"] = [{"item_index": 0, "text": text, "level": 0, "marker": "1." if ordered else "-"}]
+            pieces = split_inline_list_items(text)
+            data["items"] = [
+                {"item_index": index, "text": piece, "level": 0, "marker": "1." if ordered else "-"}
+                for index, piece in enumerate(pieces)
+            ]
         elements.append(StructuredElement(
             element_id=f"native-{page_index}-{block_index}",
             type=element_type,
@@ -349,6 +362,158 @@ def _native_elements(page: fitz.Page, page_index: int, base_font_size: float) ->
             data=data,
         ))
     return elements
+
+
+def _native_list_segments(layout_lines: Sequence[dict[str, Any]]) -> list[dict[str, Any]] | None:
+    """Split one native text block into paragraph and list runs by line markers.
+
+    Returns ``None`` when no line of the block starts with a list marker (the
+    block keeps its historical single-element handling). A line without a
+    marker that follows a list line continues that item when it is indented
+    to the item text, and starts a new paragraph run otherwise.
+    """
+    markers = [list_marker(str(line.get("text", ""))) for line in layout_lines]
+    if not any(markers):
+        return None
+    segments: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    list_left: float | None = None
+    for line, marker in zip(layout_lines, markers):
+        line_text = str(line.get("text", "")).strip()
+        box = line.get("bbox")
+        left = float(box["x"]) if isinstance(box, Mapping) else None
+        if marker is not None:
+            ordered, _marker, rest = marker
+            if current is None or current["kind"] != "list" or current["ordered"] != ordered:
+                current = {"kind": "list", "ordered": ordered, "lines": [], "items": []}
+                segments.append(current)
+            pieces = split_inline_list_items(line_text)
+            if pieces == [line_text]:
+                pieces = [rest]
+            current["lines"].append(line)
+            current["items"].extend(piece for piece in pieces if piece)
+            list_left = left
+            continue
+        continues_item = (
+            current is not None
+            and current["kind"] == "list"
+            and current["items"]
+            and (left is None or list_left is None or left > list_left + 2.0)
+        )
+        if continues_item:
+            current["lines"].append(line)
+            current["items"][-1] = f"{current['items'][-1]} {line_text}".strip()
+            continue
+        if current is None or current["kind"] != "text":
+            current = {"kind": "text", "lines": []}
+            segments.append(current)
+        current["lines"].append(line)
+    return segments
+
+
+def _native_segment_elements(
+    segments: Sequence[dict[str, Any]],
+    page_index: int,
+    block_index: int,
+    block_box: dict[str, float],
+    base_font_size: float,
+) -> list[StructuredElement]:
+    elements: list[StructuredElement] = []
+    for segment_index, segment in enumerate(segments):
+        lines = segment["lines"]
+        spans = [span for line in lines for span in line.get("spans", [])]
+        text = " ".join(str(line.get("text", "")).strip() for line in lines).strip()
+        if not text:
+            continue
+        line_boxes = [line["bbox"] for line in lines if isinstance(line.get("bbox"), Mapping)]
+        box = dict(block_box) if len(segments) == 1 or not line_boxes else _bbox_union(line_boxes)
+        element_id = f"native-{page_index}-{block_index}" + (f"-{segment_index}" if segment_index else "")
+        data: dict[str, Any] = {"spans": spans, "layout_lines": list(lines)}
+        if segment["kind"] == "list":
+            ordered = bool(segment["ordered"])
+            data["items"] = [
+                {"item_index": index, "text": item, "level": 0, "marker": "1." if ordered else "-"}
+                for index, item in enumerate(segment["items"])
+            ]
+            elements.append(StructuredElement(
+                element_id=element_id,
+                type=StructuredElementType.LIST,
+                page_index=page_index,
+                text=text,
+                bbox=box,
+                source="pymupdf_native",
+                ordered=ordered,
+                data=data,
+            ))
+            continue
+        max_size = max([10.0] + [float(span.get("font_size", 10.0)) for span in spans])
+        bold = any(bool(span.get("bold")) for span in spans)
+        heading = classify_heading_level(max_size, base_font_size, bold, text, is_isolated=True)
+        elements.append(StructuredElement(
+            element_id=element_id,
+            type=StructuredElementType.HEADING if heading else StructuredElementType.PARAGRAPH,
+            page_index=page_index,
+            text=text,
+            bbox=box,
+            source="pymupdf_native",
+            level=heading,
+            data=data,
+        ))
+    return elements
+
+
+def _heading_style(element: StructuredElement) -> tuple[float, bool]:
+    spans = (element.data or {}).get("spans", [])
+    size = max([10.0] + [float(span.get("font_size", 10.0)) for span in spans if isinstance(span, Mapping)])
+    bold = any(bool(span.get("bold")) for span in spans if isinstance(span, Mapping))
+    return size, bold
+
+
+def _rank_native_heading_levels(pages: Sequence[list[StructuredElement]]) -> list[list[StructuredElement]]:
+    """Assign native heading levels by the rank of their style across the document.
+
+    The existing classifier still decides whether a block is a heading. Its
+    level used fixed size ratios, which flattened mixed hierarchies (24/17/13.5
+    pt all became H1/H2). Distinct styles (font sizes less than 0.6 pt from the
+    next larger one share a level, then bold before regular) are ranked largest first and mapped to
+    consecutive levels starting at the smallest level the classifier gave.
+    Documents with a single heading style keep their levels unchanged.
+    """
+    headings = [
+        element
+        for elements in pages
+        for element in elements
+        if element.type is StructuredElementType.HEADING and element.level
+    ]
+    if len(headings) < 2:
+        return [list(elements) for elements in pages]
+    styles = {element.element_id: _heading_style(element) for element in headings}
+    cluster_of: dict[float, int] = {}
+    previous: float | None = None
+    cluster = 0
+    for size in sorted({size for size, _ in styles.values()}, reverse=True):
+        if previous is not None and previous - size > 0.6:
+            cluster += 1
+        cluster_of[size] = cluster
+        previous = size
+
+    def style_key(style: tuple[float, bool]) -> tuple[int, bool]:
+        size, bold = style
+        return cluster_of[size], not bold
+    ranked = sorted({style_key(style) for style in styles.values()})
+    if len(ranked) < 2:
+        return [list(elements) for elements in pages]
+    start = min(element.level or 1 for element in headings)
+    level_for = {key: min(6, start + index) for index, key in enumerate(ranked)}
+    return [
+        [
+            replace(element, level=level_for[style_key(styles[element.element_id])])
+            if element.element_id in styles
+            else element
+            for element in elements
+        ]
+        for elements in pages
+    ]
 
 
 def _ocr_elements(page_result: PageResult) -> list[StructuredElement]:
@@ -524,7 +689,122 @@ def _is_list_line(text: str) -> tuple[bool, bool, str]:
         return True, False, BULLET_REGEX.sub("", clean, count=1).strip()
     if NUMBERED_LIST_REGEX.match(clean):
         return True, True, NUMBERED_LIST_REGEX.sub("", clean, count=1).strip()
+    marker = list_marker(clean, ocr=True)
+    if marker is not None:
+        # Tesseract often reads a "•" bullet as "¢", "«" or "°".
+        return True, marker[0], marker[2]
     return False, False, clean
+
+
+_OCR_MISREAD_RUN = re.compile(rf"(^|\s)[{OCR_BULLET_MISREADS}](?=\s)")
+
+
+def _ocr_list_items(line_text: str, stripped: str) -> list[str]:
+    """Items of one OCR list line: split merged "• A • B" / "1. A 2. B" runs."""
+    clean = line_text.strip()
+    if clean[:1] in OCR_BULLET_MISREADS:
+        clean = _OCR_MISREAD_RUN.sub(lambda match: match.group(1) + "\u2022", clean)
+    pieces = split_inline_list_items(clean)
+    return pieces if pieces != [clean] else [stripped]
+
+
+# Share of the font size covered by a word's ink box, by letter classes
+# (Helvetica-like proportions): ascenders/capitals plus descenders, ascenders
+# or capitals only, descenders only, x-height only.
+_ASCENDER_CHARACTERS = frozenset("bdfhijklt0123456789")
+_DESCENDER_CHARACTERS = frozenset("gjpqy")
+
+
+def _ocr_token_font_size(text: str, height: float) -> float | None:
+    """Estimate a word's font size (in layout units) from its OCR box height."""
+    characters = [character for character in text if character.isalnum()]
+    if len(characters) < 2 or height <= 0:
+        return None
+    ascender = any(character in _ASCENDER_CHARACTERS or character.isupper() for character in characters)
+    descender = any(character in _DESCENDER_CHARACTERS for character in characters)
+    share = 0.93 if ascender and descender else 0.72 if ascender else 0.73 if descender else 0.52
+    return height / share
+
+
+def _ocr_line_font_size(line: _OCRLayoutLine) -> float | None:
+    sizes = [size for token in line.tokens if (size := _ocr_token_font_size(token[0], token[2]["height"])) is not None]
+    return _median_ocr_value(sizes) if sizes else None
+
+
+def _ocr_line_confidences(page_result: PageResult) -> dict[str, float]:
+    """Mean word confidence per OCR line on a 0-100 scale (lines without any omitted)."""
+    tokens = page_result.tokens_by_id
+    result: dict[str, float] = {}
+    for line in page_result.lines:
+        values = []
+        for token_id in line.token_ids:
+            confidence = getattr(tokens.get(token_id), "confidence", None)
+            if confidence is None:
+                continue
+            value = float(confidence.raw_value)
+            values.append(value * 100.0 if str(confidence.scale) == "0_1" else value)
+        if values:
+            result[line.id] = sum(values) / len(values)
+    return result
+
+
+# Size-based OCR headings need confidently recognised words: large glyphs of a
+# script the OCR language does not cover come back as low-confidence noise.
+OCR_HEADING_MIN_CONFIDENCE = 70.0
+
+
+def _ocr_size_heading_levels(
+    lines: Sequence[_OCRLayoutLine],
+    excluded: set[str],
+    page_height: float,
+    confidences: Mapping[str, float] | None = None,
+) -> dict[str, int]:
+    """Heading levels from estimated font size, ranked within the page.
+
+    A line is a candidate when its estimated font size is at least 1.2x the
+    page's body size (median over lines with three or more words), it reads as
+    a short title (linguistic, at most 12 words, no closing punctuation, not a
+    list item), its words were recognised with a mean confidence of at least
+    ``OCR_HEADING_MIN_CONFIDENCE`` (when the engine reports confidences) and it
+    is not part of a recovered table or the footer band.
+    Candidate sizes are clustered (a new cluster below 85% of the previous
+    one) and the largest cluster becomes level 1.
+    """
+    sizes = {line.line_id: _ocr_line_font_size(line) for line in lines}
+    body = [size for line in lines if line.line_id not in excluded and len(line.tokens) >= 3 and (size := sizes[line.line_id])]
+    if len(body) < 3:
+        return {}
+    body_size = _median_ocr_value(body)
+    candidates: dict[str, float] = {}
+    for line in lines:
+        size = sizes[line.line_id]
+        text = line.text.strip()
+        if size is None or line.line_id in excluded or size < body_size * 1.2:
+            continue
+        if not _is_linguistic_line(text) or len(text) > 100 or len(text.split()) > 12:
+            continue
+        if text.endswith((".", ",", ";", ":")) or _is_list_line(text)[0] or "|" in text:
+            continue
+        if line.layout_bbox["y"] > page_height * 0.92:
+            continue
+        confidence = (confidences or {}).get(line.line_id)
+        if confidence is not None and confidence < OCR_HEADING_MIN_CONFIDENCE:
+            continue
+        candidates[line.line_id] = size
+    # Cluster by the gap to the next larger size (below 88% starts a new level).
+    rank_of: dict[float, int] = {}
+    previous: float | None = None
+    rank = 0
+    for size in sorted(set(candidates.values()), reverse=True):
+        if previous is not None and size < previous * 0.88:
+            rank += 1
+        rank_of[size] = rank
+        previous = size
+    return {line_id: min(6, rank_of[size] + 1) for line_id, size in candidates.items()}
+
+
+def _normalized_heading_text(text: str) -> str:
+    return " ".join(re.findall(r"[^\W_]+", text.lower(), flags=re.UNICODE))
 
 
 def _table_header_groups(line: _OCRLayoutLine) -> list[dict[str, Any]]:
@@ -832,7 +1112,16 @@ def _ocr_structured_elements(
     *,
     enable_scanned_table_recognition: bool = False,
     enable_legacy_table_reconstruction: bool = True,
+    native_heading_levels: Mapping[str, int] | None = None,
 ) -> list[StructuredElement]:
+    """Structure one OCR page.
+
+    ``native_heading_levels`` (normalized heading text -> level) is given for
+    MIXED pages: their OCR lines become sized headings only when they repeat a
+    heading of the page's native text layer, because size estimates there would
+    mostly promote text inside embedded pictures. Scanned pages estimate
+    heading levels from the OCR box heights instead.
+    """
     lines = _ocr_layout_lines(page_result)
     if not lines:
         return _ocr_elements(page_result)
@@ -845,6 +1134,28 @@ def _ocr_structured_elements(
         table, table_line_ids = _aligned_numeric_ocr_table(lines, page_result, median_height)
     if table is None and enable_legacy_table_reconstruction:
         table, table_line_ids = _simple_ocr_table(lines, page_result, median_height)
+    if native_heading_levels is None:
+        size_levels = _ocr_size_heading_levels(lines, table_line_ids, page_height, _ocr_line_confidences(page_result))
+    else:
+        size_levels = {
+            line.line_id: native_heading_levels[key]
+            for line in lines
+            if line.line_id not in table_line_ids
+            and (key := _normalized_heading_text(line.text)) in native_heading_levels
+        }
+    if size_levels and native_heading_levels is None:
+        # Scanned page: size levels are the page's evidence, so headings only
+        # the old heuristic found go below them.
+        deepest = max(size_levels.values())
+        heading_levels = {
+            line_id: size_levels.get(line_id) or (min(6, max(level, deepest + 1)) if level else None)
+            for line_id, level in heading_levels.items()
+        }
+    elif size_levels:
+        # MIXED page: lines repeating a native heading take its ranked level;
+        # the other headings keep their levels (one matched heading says
+        # nothing about the rest of the page).
+        heading_levels = {line_id: size_levels.get(line_id) or level for line_id, level in heading_levels.items()}
     elements: list[StructuredElement] = []
     current: list[_OCRLayoutLine] = []
 
@@ -906,14 +1217,14 @@ def _ocr_structured_elements(
         if is_list:
             flush_paragraph()
             list_lines = [line]
-            list_values = [(ordered, list_text)]
+            list_values = [(ordered, item) for item in _ocr_list_items(line.text, list_text)]
             while index + 1 < len(lines):
                 next_line = lines[index + 1]
                 next_is_list, next_ordered, next_text = _is_list_line(next_line.text)
                 if not next_is_list or next_ordered != ordered or _line_gap(list_lines[-1], next_line) > median_height * 2.5:
                     break
                 list_lines.append(next_line)
-                list_values.append((next_ordered, next_text))
+                list_values.extend((next_ordered, item) for item in _ocr_list_items(next_line.text, next_text))
                 index += 1
             elements.append(StructuredElement(
                 element_id=f"ocr-list-{page_result.page_index}-{len(elements)}",
@@ -1169,19 +1480,47 @@ def _markdown_table(element: StructuredElement) -> str:
     return "\n".join(lines)
 
 
+_UNESCAPED_PIPE = re.compile(r"(?<!\\)\|")
+
+
+def _escape_pipes(text: str) -> str:
+    """Escape ``|`` in non-table text so a stray pipe never forms a GFM table."""
+    return _UNESCAPED_PIPE.sub(r"\\|", text)
+
+
+def _list_item_texts(raw: str) -> list[str]:
+    """One stored list item, split when it holds several merged items."""
+    pieces = split_inline_list_items(raw)
+    if pieces != [raw]:
+        return pieces
+    return [_MARKDOWN_LIST_MARKER.sub("", raw)]
+
+
 def _markdown_list(element: StructuredElement) -> str:
     lines: list[str] = []
-    for index, item in enumerate((element.data or {}).get("items", [])):
+    number = 0
+    for item in (element.data or {}).get("items", []):
         if not isinstance(item, Mapping):
             item = {"text": item}
-        text = _MARKDOWN_LIST_MARKER.sub("", str(item.get("text", "")).strip())
-        marker = f"{index + 1}." if element.ordered else "-"
         try:
             level = max(0, int(item.get("level", 0) or 0))
         except (TypeError, ValueError):
             level = 0
-        lines.append(f"{'  ' * level}{marker} {text}".rstrip())
+        for text in _list_item_texts(str(item.get("text", "")).strip()):
+            number += 1
+            marker = f"{number}." if element.ordered else "-"
+            lines.append(f"{'  ' * level}{marker} {_escape_pipes(text)}".rstrip())
     return "\n".join(lines)
+
+
+def _markdown_text_block(text: str) -> str:
+    """A paragraph; a run of glyph bullets ("• A • B") is rendered as a list."""
+    stripped = text.strip()
+    if stripped[:1] and stripped[0] in LIST_BULLET_GLYPHS:
+        pieces = split_inline_list_items(stripped)
+        if len(pieces) >= 2:
+            return "\n".join(f"- {_escape_pipes(piece)}" for piece in pieces)
+    return _escape_pipes(text)
 
 
 def render_structured_markdown(result: StructuredDocumentResult, *, emit_page_breaks: bool = True) -> str:
@@ -1198,9 +1537,9 @@ def render_structured_markdown(result: StructuredDocumentResult, *, emit_page_br
             page_width = 0.0
         for element in _page_layout_order(page):
             if element.type is StructuredElementType.HEADING:
-                chunks.append(f"{'#' * max(1, min(6, element.level or 1))} {element.text}".strip())
+                chunks.append(f"{'#' * max(1, min(6, element.level or 1))} {_escape_pipes(element.text)}".strip())
             elif element.type in (StructuredElementType.PARAGRAPH, StructuredElementType.TEXT_BLOCK):
-                chunks.extend(_layout_text_blocks(element, page_width))
+                chunks.extend(_markdown_text_block(block) for block in _layout_text_blocks(element, page_width))
             elif element.type is StructuredElementType.LIST:
                 rendered = _markdown_list(element)
                 if rendered:
@@ -1212,12 +1551,12 @@ def render_structured_markdown(result: StructuredDocumentResult, *, emit_page_br
             elif element.type is StructuredElementType.IMAGE:
                 chunks.append(f"![{element.data.get('alt_text', 'Figure')}]({element.data.get('url', '')})")
             elif element.type is StructuredElementType.CAPTION:
-                chunks.append(f"*{element.text}*")
+                chunks.append(f"*{_escape_pipes(element.text)}*")
             elif element.type is StructuredElementType.FORMULA:
                 if element.text:
                     chunks.append(f"$${element.text}$$")
             elif element.text:
-                chunks.append(element.text)
+                chunks.append(_escape_pipes(element.text))
     rendered = "\n\n".join(chunk.strip() for chunk in chunks if chunk and chunk.strip())
     return f"{rendered}\n" if rendered else ""
 
@@ -1247,13 +1586,20 @@ class StructuredDocumentProcessor:
         routing_policy: str = "AUTO",
         cancellation_check: Callable[[], None] | None = None,
         page_progress_callback: Callable[[int, int, StructuredPage], None] | None = None,
+        password: str | None = None,
     ) -> StructuredDocumentResult:
+        """Build the structured result for a local PDF.
+
+        ``password`` opens an encrypted PDF (ignored for unencrypted files);
+        a missing or rejected password raises ``PDFPasswordError``.
+        """
         source_path = Path(pdf_path)
         started = time.monotonic()
         source_size = source_path.stat().st_size
         if source_size > structured_max_input_bytes():
             raise ValueError("structured OCR input exceeds the configured byte limit")
         with fitz.open(str(source_path)) as document:
+            check_pdf_password(document, password)
             if len(document) == 0 or len(document) > structured_max_pages():
                 raise ValueError("structured OCR input exceeds the configured page limit")
             ocr_worker = self.ocr_worker or OCRV2Worker(
@@ -1268,6 +1614,7 @@ class StructuredDocumentProcessor:
             with raster_policy(structured_max_raster_pixels(), cancellation_check):
                 ocr_result = ocr_worker.process_document(
                     source_path,
+                    password=password,
                     language=language,
                     language_mode=language_mode,
                     languages=languages,
@@ -1278,6 +1625,42 @@ class StructuredDocumentProcessor:
                     page_progress_callback=None,
                 )
             base_font_size = calculate_document_base_font_size(document)
+            # Native elements for every page first, so heading levels can be
+            # ranked across the whole document (pages with a native text layer
+            # take part; MIXED pages reuse their ranked native headings).
+            native_pages: list[list[StructuredElement]] = []
+            for page_index, (pdf_page, ocr_page) in enumerate(zip(document, ocr_result.pages)):
+                if cancellation_check:
+                    cancellation_check()
+                native_pages.append(_native_elements(pdf_page, page_index, base_font_size))
+            uses_native = [
+                ocr_page.content_classification.value in {PageContentClassification.TEXT_NATIVE.value, PageContentClassification.MIXED.value}
+                or ocr_page.processing_source is PageProcessingSource.NATIVE_EXTRACTION
+                for ocr_page in ocr_result.pages[:len(native_pages)]
+            ]
+            def ranking_input(elements: list[StructuredElement], ocr_page: PageResult) -> list[StructuredElement]:
+                if ocr_page.content_classification.value != PageContentClassification.MIXED.value:
+                    return elements
+                # A MIXED page shows its OCR lines; only native headings that an
+                # OCR line repeats reach the output, so only they are ranked.
+                seen = {_normalized_heading_text(line.text) for line in ocr_page.lines}
+                return [
+                    element
+                    for element in elements
+                    if element.type is not StructuredElementType.HEADING
+                    or _normalized_heading_text(element.text) in seen
+                ]
+
+            ranked_pages = _rank_native_heading_levels(
+                [
+                    ranking_input(elements, ocr_page) if used else []
+                    for elements, used, ocr_page in zip(native_pages, uses_native, ocr_result.pages)
+                ]
+            )
+            native_pages = [
+                ranked if used else elements
+                for elements, ranked, used in zip(native_pages, ranked_pages, uses_native)
+            ]
             plumber_doc = None
             plumber_attempted = False
             try:
@@ -1288,7 +1671,7 @@ class StructuredDocumentProcessor:
                     if cancellation_check:
                         cancellation_check()
                     classification = ocr_page.content_classification.value
-                    native = _native_elements(pdf_page, page_index, base_font_size)
+                    native = native_pages[page_index]
                     tables: list[StructuredElement] = []
                     if classification in {PageContentClassification.TEXT_NATIVE.value, PageContentClassification.MIXED.value} and not plumber_attempted:
                         # Open pdfplumber once, and only when a page can use
@@ -1297,17 +1680,29 @@ class StructuredDocumentProcessor:
                         plumber_attempted = True
                         try:
                             import pdfplumber
-                            plumber_doc = pdfplumber.open(str(source_path))
+                            plumber_doc = (
+                                pdfplumber.open(str(source_path), password=password)
+                                if password
+                                else pdfplumber.open(str(source_path))
+                            )
                         except Exception:
                             plumber_doc = None
                     if plumber_doc is not None and classification in {PageContentClassification.TEXT_NATIVE.value, PageContentClassification.MIXED.value}:
                         tables = _table_elements(plumber_doc.pages[page_index], page_index)
                         table_boxes = [table.bbox for table in tables]
                         native = [element for element in native if not any(_overlaps(element.bbox, box) for box in table_boxes)]
+                    native_headings = None
+                    if classification == PageContentClassification.MIXED.value:
+                        native_headings = {
+                            _normalized_heading_text(element.text): element.level
+                            for element in native
+                            if element.type is StructuredElementType.HEADING and element.level
+                        }
                     ocr = _ocr_structured_elements(
                         ocr_page,
                         enable_scanned_table_recognition=self.enable_scanned_table_recognition,
                         enable_legacy_table_reconstruction=classification != PageContentClassification.MIXED.value,
+                        native_heading_levels=native_headings,
                     )
                     if classification == PageContentClassification.TEXT_NATIVE.value or ocr_page.processing_source is PageProcessingSource.NATIVE_EXTRACTION:
                         elements = native + tables
