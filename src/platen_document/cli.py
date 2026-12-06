@@ -18,6 +18,7 @@ from .api import DocumentProcessor, EngineConfiguration
 from .engine.contracts import Rect
 from .engine.markup import MarkupRegion
 from .engine.validation import OCRProfile
+from .errors import PlatenError
 
 
 _ROUTES = ("AUTO", "FAST", "QUALITY", "GEOMETRY", "LANGUAGE_FALLBACK", "FORCE_OCR")
@@ -78,6 +79,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {_package_version()}")
     commands = parser.add_subparsers(dest="command", required=True)
+
+    convert = commands.add_parser(
+        "convert",
+        help="Convert a PDF to Markdown, text, JSON or a searchable PDF (format from OUTPUT's extension)",
+        description="One-step conversion with automatic text-layer/OCR routing, built on platen_document.convert.",
+    )
+    convert.add_argument("input", type=Path)
+    convert.add_argument("output", type=Path, help="Output path ending in .md, .txt, .json or .pdf")
+    convert.add_argument("--format", choices=("md", "txt", "json", "pdf"), help="Override the format implied by OUTPUT")
+    convert.add_argument("--pages", help="One-based pages, e.g. 1,3-5 (default: all)")
+    convert.add_argument("--languages", help="OCR languages, e.g. en or eng+deu (default: English)")
+    convert.add_argument("--timeout", type=float, help="Give up after this many seconds (checked between pages)")
+    _add_password(convert)
+    _add_config(convert)
 
     doctor = commands.add_parser("doctor", help="Report installed local OCR and SDK capabilities")
     _add_config(doctor)
@@ -300,8 +315,21 @@ def _prepare_pdf(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
 
 
+def _convert(args: argparse.Namespace, config: EngineConfiguration) -> int:
+    from ._document import convert
+
+    result = convert(
+        args.input, args.output, format=args.format, password=_password(args), pages=args.pages,
+        languages=args.languages, timeout=args.timeout, config=config,
+    )
+    _write(_json(result.to_dict()), None)
+    return 0
+
+
 def run(args: argparse.Namespace) -> int:
     config = _config(args)
+    if args.command == "convert":
+        return _convert(args, config)
     if args.command == "doctor":
         from .diagnostics import build_doctor_report
         _write(_json(build_doctor_report(config)), None)
@@ -408,6 +436,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("Interrupted", file=sys.stderr)
         return 130
+    except PlatenError as exc:
+        print(f"platen-document: {exc.code}: {exc}", file=sys.stderr)
+        if exc.hint:
+            print(f"hint: {exc.hint}", file=sys.stderr)
+        return 1
     except Exception as exc:
         print(f"platen-document: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1

@@ -14,6 +14,14 @@ scanned-page OCR.
 
 ## Examples
 
+Convert in one step (format from the output extension: .md, .txt, .json or a
+searchable .pdf), with automatic text-layer/OCR routing:
+
+    platen-document convert input.pdf output.md --pages 1-3 --languages en --timeout 120
+
+Errors from `convert` print a stable code and a hint, for example
+`platen-document: password_required: ...` followed by `hint: ...`.
+
 Extract native or OCR text to a file:
 
     platen-document text input.pdf -o output.txt --language eng
