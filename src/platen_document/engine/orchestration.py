@@ -86,6 +86,67 @@ class OCRV2Worker:
         self.max_raster_pixels = effective_raster_limit(max_raster_pixels)
         self.table_aware_ocr = table_aware_ocr
 
+    def _undetermined_page(
+        self,
+        page: object,
+        item: "_UndeterminedPage",
+        policy: OCRLanguagePolicy,
+        languages: tuple[str, ...],
+        cancellation_check: CancellationCheck | None,
+    ) -> tuple[PageResult, Provenance | None]:
+        """OCR an AUTO page that had no usable language evidence.
+
+        The page is recognized with ``languages`` (taken from the other
+        pages). Its metadata still says the language was not detected: the
+        detector's status, scripts, confidence and reason are kept, and no
+        detected languages are claimed. A page with no recognized text is
+        settled exactly like the same page with an explicit language.
+        """
+        detection = item.detection
+        emit("LANGUAGE_FALLBACK", page_index=item.page_index, languages=list(languages), reason=detection.reason)
+        with raster_policy(self.max_raster_pixels, cancellation_check):
+            raster = self.raster_preparer.prepare(page)
+        _check(cancellation_check)
+        if self.max_raster_pixels is not None and raster.image.width * raster.image.height > self.max_raster_pixels:
+            raise RasterAdmissionError(
+                f"page raster pixel count {raster.image.width * raster.image.height} "
+                f"exceeds configured structured OCR limit {self.max_raster_pixels}"
+            )
+        base = self.adapters.get("tesseract_v2")
+        if not isinstance(base, TesseractAdapter):
+            raise EngineUnavailableError("the undetermined-language fallback needs the system Tesseract adapter")
+        expression = "+".join(languages)
+        adapter = base if base.languages == expression else TesseractAdapter(
+            expression,
+            timeout=base.timeout,
+            tessdata_dir=str(base.tessdata_dir) if base.tessdata_dir else None,
+            tesseract_binary=base.tesseract_binary,
+            table_aware_ocr=base.table_aware_ocr,
+        )
+        if not adapter.readiness():
+            adapter.initialize()
+        if not adapter.readiness():
+            raise RuntimeError("adapter tesseract_v2 did not reach readiness")
+        output = adapter.recognize_page(item.page_id, raster)
+        normalized = normalize_page_output(
+            output,
+            page_index=item.page_index,
+            geometry=raster.geometry,
+            classification=item.decision.classification,
+            processing_source=PageProcessingSource.OCR_RECOGNITION,
+            language=LanguageMetadata(
+                policy.languages,
+                (),
+                detection.status.value,
+                detection.scripts,
+                "DETECTED" if detection.scripts else "NOT_DETECTED",
+                policy.mode.value,
+                detection.confidence,
+                detection.reason,
+            ),
+        )
+        return normalized, output.provenance or None
+
     def _native_output(self, candidate: object) -> UnnormalizedPageOutput:
         native = candidate  # keep the small conversion explicit at this boundary
         return UnnormalizedPageOutput(
@@ -240,6 +301,10 @@ class OCRV2Worker:
             executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="platen-ocr") if workers > 1 else None
             cancel_event = threading.Event()
             slots: deque[_PageSlot] = deque()
+            # AUTO only: languages detected per page, and pages without usable
+            # language evidence, which are settled after the others.
+            detected_languages: list[str] = []
+            undetermined: list[_UndeterminedPage] = []
 
             def worker_cancel() -> None:
                 if cancel_event.is_set():
@@ -375,7 +440,16 @@ class OCRV2Worker:
 
                                 detection = detector.detect(candidates, probe, probe_many)
                                 if detection.policy is None:
-                                    raise LanguageDetectionUncertainError(detection.reason)
+                                    if detection.status is not LanguageDecisionStatus.UNDETERMINED:
+                                        # Conflicting script evidence stays a page failure.
+                                        raise LanguageDetectionUncertainError(detection.reason)
+                                    # No usable language evidence (a blank page, or text
+                                    # without a detectable script). Settle it after every
+                                    # other page, with the languages they detected.
+                                    emit("LANGUAGE_DETECTION_DEFERRED", page_index=page_index, reason=detection.reason)
+                                    undetermined.append(_UndeterminedPage(page_index, page_id, decision, detection, time.monotonic() - started))
+                                    continue
+                                detected_languages.extend(detection.policy.languages)
                                 page_policy = detection.policy
                             if isinstance(self.adapters.get("tesseract_v2"), TesseractAdapter) and page_policy.mode is OCRLanguageMode.EXPLICIT:
                                 base_adapter = self.adapters["tesseract_v2"]
@@ -454,6 +528,31 @@ class OCRV2Worker:
                     slots.append(_PageSlot(page, page_index, page_id, decision, started, future, outcome))
                     drain(block=False)
                 drain(block=True)
+                if undetermined:
+                    fallback = undetermined_fallback_languages(detected_languages)
+                    for item in undetermined:
+                        _check(cancellation_check)
+                        page = document[item.page_index]
+                        resumed = time.monotonic() - item.elapsed_seconds
+                        prov = None
+                        try:
+                            normalized, prov = self._undetermined_page(
+                                page, item, policy, fallback, cancellation_check,
+                            )
+                            if page_timeout_seconds is not None and time.monotonic() - resumed > page_timeout_seconds:
+                                raise OCRTimeoutError(f"page {item.page_index} exceeded {page_timeout_seconds}s")
+                            outcome = (replace(normalized, validation=validate_document_placeholder(normalized, profile)), prov, None)
+                        except (RasterAdmissionError, ConfigurationError, OCRCancellationError):
+                            raise
+                        except Exception as exc:
+                            if exc.__class__.__name__ == "JobCancelledException":
+                                raise
+                            outcome = (None, prov, exc)
+                        slots.append(_PageSlot(page, item.page_index, item.page_id, item.decision, resumed, None, outcome))
+                        drain(block=True)
+                    # Deferred pages settle last; the result keeps page order.
+                    position = {index: order for order, index in enumerate(selected_page_indices)}
+                    pages.sort(key=lambda page_result: position[page_result.page_index])
             finally:
                 cancel_event.set()
                 if executor is not None:
@@ -478,6 +577,37 @@ def default_ocr_adapters(ocr_engine: str = OCR_ENGINE_AUTO, *, table_aware_ocr: 
         adapters["tesseract_v2"] = TesseractAdapter("eng", table_aware_ocr=table_aware_ocr)
     adapters["ppocrv6_medium_v2"] = PPOCRv6MediumAdapter()
     return adapters
+
+
+#: Most languages an undetermined AUTO page is OCR'd with: the largest set the
+#: AUTO detector itself can choose (``eng+sin+tam``).
+UNDETERMINED_FALLBACK_MAX_LANGUAGES = 3
+#: Used when no other page of the document had a detected language.
+UNDETERMINED_FALLBACK_DEFAULT = ("eng",)
+
+
+def undetermined_fallback_languages(detected: Sequence[str]) -> tuple[str, ...]:
+    """Languages for an AUTO page whose language could not be detected.
+
+    ``detected`` holds one entry per language per page that AUTO detected in
+    the same document. The most frequent languages come first (ties in code
+    order), at most :data:`UNDETERMINED_FALLBACK_MAX_LANGUAGES`; with no
+    detections, :data:`UNDETERMINED_FALLBACK_DEFAULT`.
+    """
+    counts: dict[str, int] = {}
+    for code in detected:
+        counts[code] = counts.get(code, 0) + 1
+    ranked = sorted(counts, key=lambda code: (-counts[code], code))
+    return tuple(ranked[:UNDETERMINED_FALLBACK_MAX_LANGUAGES]) or UNDETERMINED_FALLBACK_DEFAULT
+
+
+@dataclass(frozen=True)
+class _UndeterminedPage:
+    page_index: int
+    page_id: str
+    decision: object
+    detection: object
+    elapsed_seconds: float
 
 
 @dataclass

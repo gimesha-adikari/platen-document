@@ -328,9 +328,30 @@ exceeds the global Tesseract limit (`GLOBAL_TESSERACT_CAPACITY`, default 2),
 results and progress callbacks stay in page order and equal the serial result,
 and AUTO language detection and PP-OCR pages still run serially (the
 independent first-round AUTO probes do overlap within the same cap, with an
-unchanged decision). If Tesseract
+unchanged decision). The one exception is an AUTO page whose language cannot
+be identified (see below): it is recognized after the other pages, so its
+progress callback comes last. If Tesseract
 itself is multi-threaded, consider `OMP_THREAD_LIMIT=1` to avoid
 oversubscribing CPUs.
+
+## Pages AUTO language detection cannot identify
+
+With `language="auto"`, each scanned page is probed to choose its OCR
+languages. Some pages give no usable evidence: a blank scanned page, or text
+with no detectable script (numbers only, very little text, low confidence).
+Such a page is not a failure. It is recognized with the languages AUTO
+detected on the document's other pages, most frequent first (at most three),
+or English when no page had a detected language.
+
+- A page with no recognized text comes out exactly as it would with an
+  explicit language (`BLANK` in the structured result), with no extra warning.
+- A page with text keeps it, and the structured result (and the Markdown
+  facade's `warnings`) carries `LANGUAGE_DETECTION_UNCERTAIN:<page index>`.
+
+The page's language metadata still says the language was not detected
+(`status` `UNDETERMINED`, no detected languages, the detector's `reason`).
+Pages with conflicting script evidence (`UNCERTAIN`) still fail with
+`LanguageDetectionUncertainError`, as before.
 
 ## Region-based markup
 
