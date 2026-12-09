@@ -11,10 +11,11 @@ Markdown and structured result do not repeat it. Only scanned pages
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, Sequence
 
-from .contracts import OCRBlock, OCRLine, PageResult, Rect
+from .contracts import PageResult, Rect
+from .normalization import prune_page_result
 
 # (x0, y0, x1, y1) in PDF points of the visible page, top-left origin (the
 # coordinate space of OCR page results).
@@ -173,63 +174,12 @@ def _inside(rect: Rect, boxes: Sequence[Box], width: float, height: float) -> bo
     return any(box[0] - mx <= cx <= box[2] + mx and box[1] - my <= cy <= box[3] + my for box in boxes)
 
 
-def _union(rects: Sequence[Rect]) -> Rect:
-    x0 = min(rect.x for rect in rects)
-    y0 = min(rect.y for rect in rects)
-    return Rect(x0, y0, max(rect.x1 for rect in rects) - x0, max(rect.y1 for rect in rects) - y0)
-
-
 def drop_watermark_tokens(page: PageResult, boxes: Sequence[Box]) -> tuple[PageResult, int]:
     """The page without OCR tokens inside ``boxes``, and how many lines it lost."""
     if not boxes:
         return page, 0
     width = max(float(page.geometry.width), 1.0)
     height = max(float(page.geometry.height), 1.0)
-    dropped = {token.id for token in page.tokens if _inside(token.bbox, boxes, width, height)}
-    tokens_by_id = page.tokens_by_id
-    lines: list[OCRLine] = []
-    removed_lines: set[str] = set()
-    for line in page.lines:
-        if not line.token_ids:
-            if _inside(line.bbox, boxes, width, height):
-                removed_lines.add(line.id)
-            else:
-                lines.append(line)
-            continue
-        kept = [tokens_by_id[token_id] for token_id in line.token_ids if token_id in tokens_by_id and token_id not in dropped]
-        if len(kept) == len(line.token_ids):
-            lines.append(line)
-        elif kept:
-            lines.append(replace(
-                line,
-                text=" ".join(token.text for token in kept),
-                bbox=_union([token.bbox for token in kept]),
-                token_ids=tuple(token.id for token in kept),
-            ))
-        else:
-            removed_lines.add(line.id)
-    if not dropped and not removed_lines:
-        return page, 0
-    lines_by_id = {line.id: line for line in lines}
-    original_lines = {line.id: line for line in page.lines}
-    blocks: list[OCRBlock] = []
-    for block in page.blocks:
-        kept_lines = [lines_by_id[line_id] for line_id in block.line_ids if line_id in lines_by_id]
-        if len(kept_lines) == len(block.line_ids) and all(line is original_lines.get(line.id) for line in kept_lines):
-            blocks.append(block)
-        elif kept_lines:
-            blocks.append(replace(
-                block,
-                text="\n".join(line.text for line in kept_lines),
-                bbox=_union([line.bbox for line in kept_lines]),
-                line_ids=tuple(line.id for line in kept_lines),
-            ))
-    cleaned = replace(
-        page,
-        text="\n".join(line.text for line in lines),
-        tokens=tuple(token for token in page.tokens if token.id not in dropped),
-        lines=tuple(lines),
-        blocks=tuple(blocks),
-        reading_order=tuple(token_id for token_id in page.reading_order if token_id not in dropped),
-    )
-    return cleaned, len(removed_lines)
+    tokens = {token.id for token in page.tokens if _inside(token.bbox, boxes, width, height)}
+    lines = {line.id for line in page.lines if not line.token_ids and _inside(line.bbox, boxes, width, height)}
+    return prune_page_result(page, token_ids=tokens, line_ids=lines)

@@ -12,6 +12,7 @@ import time
 import uuid
 import os
 import re
+import unicodedata
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -45,6 +46,7 @@ from .geometry import PreparedRaster, effective_raster_limit, raster_env_int, ra
 from .orchestration import OCRV2Worker
 from .adapters.tesseract import TesseractAdapter
 from .errors import check_pdf_password
+from .normalization import prune_page_result
 from .watermark import collect_page_marks, drop_watermark_tokens, repeated_watermark_boxes
 
 
@@ -767,6 +769,33 @@ def _ocr_line_confidences(page_result: PageResult) -> dict[str, float]:
         if values:
             result[line.id] = sum(values) / len(values)
     return result
+
+
+# OCR lines that are noise, not text: a mean word confidence under 45 and
+# either mostly non-letters or at most 3 visible characters (specks, ruling
+# fragments, logo shards). A line of mostly letters longer than that, such as
+# handwriting, is kept whatever its confidence, and a short line (a list
+# number, a bullet, a page number) recognised at 45 or above stays. Letters
+# include combining marks, so Sinhala and Tamil vowel signs count as letters.
+OCR_JUNK_MAX_CONFIDENCE = 45.0
+OCR_JUNK_MIN_LETTER_SHARE = 0.5
+OCR_JUNK_MAX_VISIBLE_CHARACTERS = 3
+
+
+def _junk_ocr_line_ids(page_result: PageResult) -> set[str]:
+    confidences = _ocr_line_confidences(page_result)
+    junk: set[str] = set()
+    for line in page_result.lines:
+        confidence = confidences.get(line.id)
+        if confidence is None or confidence >= OCR_JUNK_MAX_CONFIDENCE:
+            continue
+        visible = [character for character in line.text if not character.isspace() and unicodedata.category(character) != "Cf"]
+        if not visible:
+            continue
+        letters = sum(unicodedata.category(character)[0] in "LM" for character in visible)
+        if letters / len(visible) < OCR_JUNK_MIN_LETTER_SHARE or len(visible) <= OCR_JUNK_MAX_VISIBLE_CHARACTERS:
+            junk.add(line.id)
+    return junk
 
 
 # Size-based OCR headings need confidently recognised words: large glyphs of a
@@ -1698,6 +1727,11 @@ class StructuredDocumentProcessor:
                     classification = ocr_page.content_classification.value
                     if classification == PageContentClassification.IMAGE_SCAN.value and page_index in watermark_boxes:
                         ocr_page, _ = drop_watermark_tokens(ocr_page, watermark_boxes[page_index])
+                    junk_lines = _junk_ocr_line_ids(ocr_page)
+                    if junk_lines:
+                        # Count only: the dropped text is never echoed in warnings.
+                        ocr_page, dropped_lines = prune_page_result(ocr_page, line_ids=junk_lines)
+                        warnings.append(f"LOW_CONFIDENCE_OCR_LINES_DROPPED:{dropped_lines}:{page_index}")
                     native = native_pages[page_index]
                     tables: list[StructuredElement] = []
                     if classification in {PageContentClassification.TEXT_NATIVE.value, PageContentClassification.MIXED.value} and not plumber_attempted:

@@ -34,6 +34,17 @@
   font-size-based). Headings with wide, justified spacing up to that gap stay
   headings; a two-word line stretched further becomes ordinary text.
 
+- **Low-confidence OCR noise lines are dropped from structured output.** An
+  OCR line with a mean word confidence under 45 that is mostly non-letters or
+  has at most 3 visible characters (specks, ruling fragments) no longer
+  reaches the structured result and Markdown. Lines of mostly letters (such
+  as handwriting; combining marks, like Sinhala and Tamil vowel signs, count
+  as letters) are kept whatever their confidence, and short lines recognised
+  at 45 or above (a list number, a bullet, a page number) stay. A page that
+  lost such lines gets the warning
+  `LOW_CONFIDENCE_OCR_LINES_DROPPED:<count>:<page index>`, which carries the
+  count only, never the dropped text; validation is not affected.
+
 ## 0.2.3 - 2026-12-09
 
 ### Fixed
