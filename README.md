@@ -372,6 +372,23 @@ result. A page that lost such lines carries the warning
 result's page and document warnings. It holds the count only,
 never the dropped text, and validation is not affected.
 
+## Ruled-table warnings
+
+With `enable_scanned_table_recognition=True`, a scanned page whose ruled grids
+were examined can carry these structured-result warnings. Each holds counts
+only, never cell text, and validation is not affected:
+
+- `RULED_TABLES_RECOGNIZED:<count>:<page index>`: ruled grids emitted as
+  table elements.
+- `RULED_TABLE_CANDIDATES_LEFT_AS_TEXT:<count>:<page index>`: grids that stayed
+  text (blank forms, boxed paragraphs, a cell of more than 40 words).
+- `RULED_TABLE_DETECTION_LIMITED:<count>:<page index>`: the detector hit
+  `<count>` work limits (too many ruling lines, line groups, tables or cells,
+  the 2 s per-page time budget, or an internal error) and the page stays text
+  with no ruled tables; this is not a page failure. A raster over 12 MP is
+  reduced before analysis and also counts as a limit; the page pipeline caps
+  rasters at 10 MP, so it only applies to direct `detect_ruled_tables` calls.
+
 ## Region-based markup
 
 `DocumentProcessor.apply_markup_regions()` supports typed, one-based page

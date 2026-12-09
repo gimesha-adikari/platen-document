@@ -1,6 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.2.5 - 2026-12-09
+
+Summary:
+
+- Ruled tables on scanned pages: with `enable_scanned_table_recognition=True`,
+  tables drawn with ruling lines on `IMAGE_SCAN` pages become table elements.
+- New counts-only warnings `RULED_TABLES_RECOGNIZED:<n>:<page>` and
+  `RULED_TABLE_CANDIDATES_LEFT_AS_TEXT:<n>:<page>` (and
+  `RULED_TABLE_DETECTION_LIMITED:<n>:<page>` when a work cap is hit).
+- Hardening for untrusted rasters: the ruled-table detector never fails a
+  page and caps its work per page (pixels, line bands, line groups, tables,
+  cells, 2 s wall time).
 
 ### Added
 
