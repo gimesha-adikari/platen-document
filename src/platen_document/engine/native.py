@@ -26,6 +26,11 @@ class NativeExtractionCandidate:
     has_full_page_image: bool
     suspicious_text: bool
     geometry: PageGeometry
+    # Layout facts for the scan-watermark rule (NativeValidator). The defaults
+    # never trigger it, so hand-built candidates keep their earlier result.
+    largest_image_ratio: float = 0.0
+    native_text_area_ratio: float = 0.0
+    native_text_edge_depth: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -36,6 +41,18 @@ class NativeValidationResult:
 
 
 _SUSPICIOUS_RE = re.compile(r"[\ufffd\u200b\u200c\u200d]")
+
+# A scanner app (CamScanner and similar) stamps a short native text span, often
+# with a small logo image, into a page margin of an otherwise image-only scan.
+# Such a page is a scan, not MIXED: OCR still runs on the rendered page (which
+# shows the stamped text too), and the native text layer is left as it is.
+# All four conditions must hold. Measured on a 13-page scanner-app document:
+# 10 characters, every word within 4.8% of the nearest page edge, words cover
+# 0.23% of the page, and the scan image covers 81.8%-94.5% of it.
+SCAN_WATERMARK_MAX_CHARS = 20
+SCAN_WATERMARK_EDGE_BAND = 0.06
+SCAN_WATERMARK_MAX_TEXT_AREA = 0.01
+SCAN_WATERMARK_MIN_IMAGE_RATIO = 0.70
 
 
 class NativeExtractor:
@@ -71,12 +88,35 @@ class NativeExtractor:
         images = page.get_images(full=True) or []
         page_area = max(float(page.rect.width * page.rect.height), 1.0)
         full_page = False
+        largest_image = 0.0
+        # Word and image boxes are in unrotated page space, so the layout
+        # ratios below are measured against the unrotated page size.
+        rotation = int(getattr(page, "rotation", 0) or 0) % 360
+        unrotated_width = max(page_height if rotation in (90, 270) else page_width, 1.0)
+        unrotated_height = max(page_width if rotation in (90, 270) else page_height, 1.0)
         for image in images:
             try:
                 rects = page.get_image_rects(image)
                 full_page = full_page or any((rect.width * rect.height) / page_area >= 0.95 for rect in rects)
+                for rect in rects:
+                    width = min(float(rect.x1), unrotated_width) - max(float(rect.x0), 0.0)
+                    height = min(float(rect.y1), unrotated_height) - max(float(rect.y0), 0.0)
+                    if width > 0 and height > 0:
+                        largest_image = max(largest_image, width * height / (unrotated_width * unrotated_height))
             except Exception:
                 continue
+        text_area = 0.0
+        edge_depth = 0.0
+        for word in words:
+            if len(word) < 5 or not str(word[4]).strip():
+                continue
+            x0 = min(max(float(word[0]), 0.0), unrotated_width) / unrotated_width
+            y0 = min(max(float(word[1]), 0.0), unrotated_height) / unrotated_height
+            x1 = min(max(float(word[2]), 0.0), unrotated_width) / unrotated_width
+            y1 = min(max(float(word[3]), 0.0), unrotated_height) / unrotated_height
+            text_area += max(x1 - x0, 0.0) * max(y1 - y0, 0.0)
+            # How far the word reaches in from its nearest page edge.
+            edge_depth = max(edge_depth, min(y1, 1.0 - y0, x1, 1.0 - x0))
         return NativeExtractionCandidate(
             page_index=page_index,
             page_id=f"page-{page_index}",
@@ -86,6 +126,9 @@ class NativeExtractor:
             has_full_page_image=full_page,
             suspicious_text=bool(_SUSPICIOUS_RE.search(text)),
             geometry=PageGeometry(float(page.rect.width), float(page.rect.height), int(getattr(page, "rotation", 0) or 0)),
+            largest_image_ratio=largest_image,
+            native_text_area_ratio=text_area,
+            native_text_edge_depth=edge_depth if items else 1.0,
         )
 
 
@@ -112,6 +155,12 @@ class NativeValidator:
                 PageContentClassification.SUSPICIOUS_TEXT_LAYER,
                 ("SUSPICIOUS_UNICODE",),
             )
+        if _is_scan_with_marginal_text(candidate, text):
+            return NativeValidationResult(
+                NativeDecision.VISUAL_OCR_REQUIRED,
+                PageContentClassification.IMAGE_SCAN,
+                ("SCAN_IMAGE_WITH_MARGINAL_NATIVE_TEXT",),
+            )
         if candidate.has_full_page_image:
             return NativeValidationResult(
                 NativeDecision.MIXED_OR_REGION_REVIEW,
@@ -125,3 +174,14 @@ class NativeValidator:
                 ("NATIVE_TEXT_AND_IMAGES",),
             )
         return NativeValidationResult(NativeDecision.TRUST_NATIVE, PageContentClassification.TEXT_NATIVE, ("NATIVE_TEXT_VALIDATED",))
+
+
+def _is_scan_with_marginal_text(candidate: NativeExtractionCandidate, text: str) -> bool:
+    """A page-sized scan image whose only native text is a short margin stamp."""
+    return (
+        bool(candidate.image_count)
+        and len("".join(text.split())) <= SCAN_WATERMARK_MAX_CHARS
+        and candidate.native_text_edge_depth <= SCAN_WATERMARK_EDGE_BAND
+        and candidate.native_text_area_ratio < SCAN_WATERMARK_MAX_TEXT_AREA
+        and candidate.largest_image_ratio >= SCAN_WATERMARK_MIN_IMAGE_RATIO
+    )

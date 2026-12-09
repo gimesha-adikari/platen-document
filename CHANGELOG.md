@@ -1,5 +1,62 @@
 # Changelog
 
+## 0.2.4 - 2026-12-09
+
+Summary:
+
+- Scanner-app watermarks no longer turn scans into `MIXED` pages.
+- Repeated scanner-app stamps are removed from structured output.
+- Table rows and form lines are no longer OCR headings.
+- Low-confidence OCR noise lines are dropped from structured output.
+
+Changed behaviour with the default configuration: in the `scanned` test
+fixture, the table rows "Region Staff Sites" and "North 41 6" are no longer
+headings and are now joined in one paragraph (an accepted result of the
+heading word-gap guard). The worker configuration is unaffected.
+
+### Fixed
+
+- **Scanner-app watermarks no longer turn scans into MIXED pages.** A scan
+  whose only native text is a short stamp in a page margin (for example a
+  scanner app's name next to its logo) was classified `MIXED`, so its
+  structured output used the MIXED path: pdfplumber tables (an empty 1x4
+  table on such a scan), no OCR table reconstruction and no OCR heading
+  sizes. Such a page is now `IMAGE_SCAN` (reason
+  `SCAN_IMAGE_WITH_MARGINAL_NATIVE_TEXT`) when all of these hold: at most 20
+  native characters, every native word within 6% of the nearest page edge,
+  native words covering under 1% of the page, and one image covering at least
+  70% of it. OCR still runs on the rendered page and the native text layer is
+  kept. A near-full-page picture whose only text is a short caption in that
+  edge band is treated the same way, like the same picture without a caption.
+- **Repeated scanner-app stamps are removed from structured output.** When
+  the same short native span (at most 20 characters) with a small image next
+  to it sits at the same place (within 1% of the page size, measured from the
+  nearest corner) on at least 3 pages and at least 60% of a document's pages,
+  the OCR tokens inside the span and logo boxes are dropped from that
+  document's `IMAGE_SCAN` pages before structuring. Documents under 3 pages,
+  repeated text without an image next to it (such as a company name in the
+  footer), and page numbers are not affected. The PDF and searchable-PDF
+  output are unchanged.
+
+- **Table rows and form lines are no longer OCR headings.** On scanned
+  pages, an upper-case or large line such as a grade-table row ("MATHEMATICS",
+  then "A" in the next column) could become a Markdown heading. A line whose
+  widest gap between two consecutive words is more than 3x its height is now
+  read as columns, not as a heading, in both OCR heading rules (case-based and
+  font-size-based). Headings with wide, justified spacing up to that gap stay
+  headings; a two-word line stretched further becomes ordinary text.
+
+- **Low-confidence OCR noise lines are dropped from structured output.** An
+  OCR line with a mean word confidence under 45 that is mostly non-letters or
+  has at most 3 visible characters (specks, ruling fragments) no longer
+  reaches the structured result and Markdown. Lines of mostly letters (such
+  as handwriting; combining marks, like Sinhala and Tamil vowel signs, count
+  as letters) are kept whatever their confidence, and short lines recognised
+  at 45 or above (a list number, a bullet, a page number) stay. A page that
+  lost such lines gets the warning
+  `LOW_CONFIDENCE_OCR_LINES_DROPPED:<count>:<page index>`, which carries the
+  count only, never the dropped text; validation is not affected.
+
 ## 0.2.3 - 2026-12-09
 
 ### Fixed

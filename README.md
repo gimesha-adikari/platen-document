@@ -353,6 +353,15 @@ The page's language metadata still says the language was not detected
 Pages with conflicting script evidence (`UNCERTAIN`) still fail with
 `LanguageDetectionUncertainError`, as before.
 
+## Dropped low-confidence OCR lines
+
+OCR lines that are noise (mean word confidence under 45 and mostly
+non-letters, or at most 3 visible characters) are not part of the structured
+result. A page that lost such lines carries the warning
+`LOW_CONFIDENCE_OCR_LINES_DROPPED:<count>:<page index>` in the structured
+result's page and document warnings. It holds the count only,
+never the dropped text, and validation is not affected.
+
 ## Region-based markup
 
 `DocumentProcessor.apply_markup_regions()` supports typed, one-based page
