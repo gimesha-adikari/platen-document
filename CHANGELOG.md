@@ -26,6 +26,14 @@
   footer), and page numbers are not affected. The PDF and searchable-PDF
   output are unchanged.
 
+- **Table rows and form lines are no longer OCR headings.** On scanned
+  pages, an upper-case or large line such as a grade-table row ("MATHEMATICS",
+  then "A" in the next column) could become a Markdown heading. A line whose
+  widest gap between two consecutive words is more than 3x its height is now
+  read as columns, not as a heading, in both OCR heading rules (case-based and
+  font-size-based). Headings with wide, justified spacing up to that gap stay
+  headings; a two-word line stretched further becomes ordinary text.
+
 ## 0.2.3 - 2026-12-09
 
 ### Fixed

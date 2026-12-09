@@ -649,9 +649,29 @@ def _is_linguistic_line(text: str) -> bool:
     return letters >= 5 and visible > 0 and (letters / visible) >= 0.55
 
 
+# A heading is one run of words. A gap between two consecutive words wider than
+# 3x the line height is a column gap (a table row or a form line laid out in
+# columns), not word spacing, so such a line is never an OCR heading. On a
+# 13-page scanned form, 19 of 50 case-based and 18 of 54 size-based heading
+# candidates were rows like these (largest gaps 3.1x-22.1x the line height);
+# the candidates kept had gaps of at most 2.6x.
+OCR_HEADING_MAX_WORD_GAP = 3.0
+
+
+def _has_column_gap(line: _OCRLayoutLine) -> bool:
+    if len(line.tokens) < 2:
+        return False
+    height = max(1.0, line.layout_bbox["height"])
+    boxes = sorted((token[2] for token in line.tokens), key=lambda box: box["x"])
+    widest = max(right["x"] - (left["x"] + left["width"]) for left, right in zip(boxes, boxes[1:]))
+    return widest > OCR_HEADING_MAX_WORD_GAP * height
+
+
 def _ocr_heading_level(line: _OCRLayoutLine, index: int, lines: Sequence[_OCRLayoutLine], page_width: float, page_height: float, median_height: float) -> int | None:
     text = line.text.strip()
     if not _is_linguistic_line(text) or len(text) > 100 or len(text.split()) > 12:
+        return None
+    if _has_column_gap(line):
         return None
     if text.endswith((".", ",", ";", ":", "?", "!")) or ":" in text:
         return None
@@ -765,7 +785,8 @@ def _ocr_size_heading_levels(
     A line is a candidate when its estimated font size is at least 1.2x the
     page's body size (median over lines with three or more words), it reads as
     a short title (linguistic, at most 12 words, no closing punctuation, not a
-    list item), its words were recognised with a mean confidence of at least
+    list item, no word gap wider than ``OCR_HEADING_MAX_WORD_GAP`` line
+    heights), its words were recognised with a mean confidence of at least
     ``OCR_HEADING_MIN_CONFIDENCE`` (when the engine reports confidences) and it
     is not part of a recovered table or the footer band.
     Candidate sizes are clustered (a new cluster below 85% of the previous
@@ -786,7 +807,7 @@ def _ocr_size_heading_levels(
             continue
         if text.endswith((".", ",", ";", ":")) or _is_list_line(text)[0] or "|" in text:
             continue
-        if line.layout_bbox["y"] > page_height * 0.92:
+        if line.layout_bbox["y"] > page_height * 0.92 or _has_column_gap(line):
             continue
         confidence = (confidences or {}).get(line.line_id)
         if confidence is not None and confidence < OCR_HEADING_MIN_CONFIDENCE:
