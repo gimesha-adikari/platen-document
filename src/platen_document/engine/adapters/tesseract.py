@@ -26,7 +26,7 @@ from ..language_policy import (
     script_counts,
     scripts_for_languages,
 )
-from ..table_ocr import prepare_table_ocr_image
+from ..table_ocr import prepare_table_ocr
 from .._compat import acquire_tesseract_capacity, run_hardened_subprocess
 from .base import EngineAdapter, EngineAvailability, provenance_from_description
 
@@ -266,14 +266,17 @@ class TesseractAdapter(EngineAdapter):
         if not self.readiness():
             self.initialize()
         ocr_image = raster.image
-        table_grid = None
+        single_block = False
+        ruled_tables = None
         # The conservative line detector is defined for the existing upright
         # OCR image contract.  Preserve ordinary rotated-page OCR until an
         # orientation-aware table path is designed and tested.
         if self.table_aware_ocr and raster.geometry.rotation == 0:
-            ocr_image, table_grid = prepare_table_ocr_image(raster.image)
+            preparation = prepare_table_ocr(raster.image)
+            ocr_image, single_block = preparation.image, preparation.single_block
+            ruled_tables = preparation.ruled_tables if preparation.ruled_tables.grids or preparation.ruled_tables.limits else None
         with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as image_file:
-            if table_grid is None:
+            if ocr_image is raster.image:
                 image_file.write(raster.png_bytes)
             else:
                 ocr_image.save(image_file, format="PNG", dpi=(raster.dpi, raster.dpi))
@@ -300,7 +303,7 @@ class TesseractAdapter(EngineAdapter):
                 if cancellation_check:
                     cancellation_check()
                 command = [self.tesseract_binary, image_path, "stdout", "-l", languages]
-                if table_grid is not None:
+                if single_block:
                     command.extend(["--psm", "6"])
                 command.append("tsv")
                 if interruptible:
@@ -350,7 +353,12 @@ class TesseractAdapter(EngineAdapter):
                 coordinate_space="pixel_top_left",
                 provenance=provenance_from_description(description),
                 raw_output=raw,
-                metadata={"pixel_width": raster.image.width, "pixel_height": raster.image.height, "requested_languages": self.languages},
+                metadata={
+                    "pixel_width": raster.image.width,
+                    "pixel_height": raster.image.height,
+                    "requested_languages": self.languages,
+                    **({"ruled_tables": ruled_tables} if ruled_tables is not None else {}),
+                },
             )
         finally:
             try:

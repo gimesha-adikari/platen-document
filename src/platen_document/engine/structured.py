@@ -14,6 +14,7 @@ import os
 import re
 import unicodedata
 from abc import ABC, abstractmethod
+from bisect import bisect_right
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
@@ -1158,12 +1159,216 @@ def _aligned_numeric_ocr_table(
     return table, {line.line_id for line in table_lines}
 
 
+# A detected ruled grid becomes a table only when its OCR text fills at least
+# two rows and two columns; otherwise (blank forms, boxed text) it stays text.
+RULED_TABLE_MIN_FILLED_ROWS = 2
+RULED_TABLE_MIN_FILLED_COLUMNS = 2
+# A cell holding more than 40 OCR tokens is a paragraph in a box, not a table
+# value: such a grid stays text. On a 13-page scanned form set, table cells
+# held at most 27 tokens and the one bordered prose box held 168.
+RULED_TABLE_MAX_CELL_TOKENS = 40
+# OCR reads a vertical rule as a one-glyph token such as "|" or "l". Such a
+# token whose centre is within 0.6% of the page width of a vertical grid edge
+# is a rule, not cell text: it is dropped with the table's lines.
+RULED_TABLE_RULE_GLYPHS = frozenset("|!lI[]")
+RULED_TABLE_RULE_DISTANCE = 0.006
+
+
+def _ruled_ocr_tables(
+    lines: Sequence[_OCRLayoutLine],
+    page_result: PageResult,
+    blocked_boxes: Sequence[dict[str, float]],
+    stats: dict[str, int],
+) -> tuple[list[StructuredElement], set[str], dict[str, _OCRLayoutLine]]:
+    """Tables from the ruled grids table-aware OCR found on the page raster.
+
+    Each OCR token goes to the cell that contains its centre (mapped into the
+    grid's deskewed pixel frame). The first grid row is the header row. A grid
+    that overlaps an already recognised OCR table (``blocked_boxes``) is left
+    alone, so the existing table keeps precedence. Returns the tables, the ids
+    of lines wholly inside them, and replacement lines for lines only partly
+    inside (their remaining tokens stay in the text flow).
+    """
+    detection = page_result.ruled_tables
+    grids = tuple(getattr(detection, "grids", ()) or ())
+    geometry = page_result.geometry
+    if (
+        not grids
+        or geometry.rotation % 360
+        or not geometry.pixel_width
+        or not geometry.pixel_height
+        or not geometry.width
+        or not geometry.height
+    ):
+        return [], set(), {}
+    scale_x = geometry.pixel_width / geometry.width
+    scale_y = geometry.pixel_height / geometry.height
+
+    def box_in_points(box: tuple[int, int, int, int]) -> dict[str, float]:
+        x0, y0, x1, y1 = box
+        corners = [detection.to_image_frame(x, y) for x, y in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))]
+        left = max(0.0, min(x for x, _ in corners) / scale_x)
+        top = max(0.0, min(y for _, y in corners) / scale_y)
+        right = min(geometry.width, max(x for x, _ in corners) / scale_x)
+        bottom = min(geometry.height, max(y for _, y in corners) / scale_y)
+        return _bbox(left, top, max(left, right), max(top, bottom))
+
+    candidates = []
+    for grid in grids:
+        grid_box = box_in_points(grid.bbox)
+        if any(_overlaps(grid_box, blocked) for blocked in blocked_boxes):
+            stats["superseded"] = stats.get("superseded", 0) + 1
+            continue
+        candidates.append((grid, grid_box))
+    if not candidates:
+        return [], set(), {}
+
+    # (row, column) -> the cell covering that grid position, for an O(log n)
+    # lookup instead of scanning every cell per token. Cells partition the
+    # grid and their boxes lie on the grid edges, so the indexed cell is the
+    # one the linear scan finds; the scan remains the fallback.
+    cell_index: list[dict[tuple[int, int], Any] | None] = []
+    for grid, _ in candidates:
+        rows, columns = grid.row_edges, grid.column_edges
+        if any(b < a for a, b in zip(rows, rows[1:])) or any(b < a for a, b in zip(columns, columns[1:])):
+            cell_index.append(None)
+            continue
+        positions: dict[tuple[int, int], Any] = {}
+        for cell in grid.cells:
+            for row in range(cell.row, cell.row + cell.row_span):
+                for column in range(cell.column, cell.column + cell.column_span):
+                    positions.setdefault((row, column), cell)
+        cell_index.append(positions)
+
+    def cell_containing(candidate_index: int, grid: Any, grid_x: float, grid_y: float) -> Any:
+        positions = cell_index[candidate_index]
+        if positions is not None:
+            cell = positions.get((bisect_right(grid.row_edges, grid_y) - 1, bisect_right(grid.column_edges, grid_x) - 1))
+            if cell is not None:
+                cx0, cy0, cx1, cy1 = cell.bbox
+                if cx0 <= grid_x < cx1 and cy0 <= grid_y < cy1:
+                    return cell
+        for cell in grid.cells:
+            cx0, cy0, cx1, cy1 = cell.bbox
+            if cx0 <= grid_x < cx1 and cy0 <= grid_y < cy1:
+                return cell
+        return None
+
+    rule_distance = RULED_TABLE_RULE_DISTANCE * geometry.pixel_width
+    # (candidate index, row, column) -> [(line order, x, line index, token index)]
+    placed: dict[tuple[int, int, int], list[tuple[int, float, int, int]]] = {}
+    # candidate index -> [(line index, token index)] of rule glyphs on a vertical edge
+    rule_tokens: dict[int, list[tuple[int, int]]] = {}
+    for line_index, line in enumerate(lines):
+        for token_index, token in enumerate(line.tokens):
+            box = token[1]
+            grid_x, grid_y = detection.to_grid_frame(
+                (box["x"] + box["width"] / 2.0) * scale_x,
+                (box["y"] + box["height"] / 2.0) * scale_y,
+            )
+            for candidate_index, (grid, _) in enumerate(candidates):
+                x0, y0, x1, y1 = grid.bbox
+                if not (x0 - rule_distance <= grid_x < x1 + rule_distance and y0 <= grid_y < y1):
+                    continue
+                if token[0] in RULED_TABLE_RULE_GLYPHS and any(abs(grid_x - edge) <= rule_distance for edge in grid.column_edges):
+                    rule_tokens.setdefault(candidate_index, []).append((line_index, token_index))
+                    break
+                if not (x0 <= grid_x < x1):
+                    break
+                cell = cell_containing(candidate_index, grid, grid_x, grid_y)
+                if cell is not None:
+                    placed.setdefault((candidate_index, cell.row, cell.column), []).append(
+                        (line_index, box["x"], line_index, token_index)
+                    )
+                break
+
+    tables: list[StructuredElement] = []
+    consumed: dict[int, set[int]] = {}
+    for candidate_index, (grid, grid_box) in enumerate(candidates):
+        lattice: list[list[dict[str, Any]]] = [
+            [{"text": "", "bbox": None, "rowspan": 1, "colspan": 1} for _ in range(grid.column_count)]
+            for _ in range(grid.row_count)
+        ]
+        filled_rows: set[int] = set()
+        filled_columns: set[int] = set()
+        used: list[tuple[int, int]] = []
+        for cell in grid.cells:
+            members = sorted(placed.get((candidate_index, cell.row, cell.column), ()))
+            tokens = [lines[line_index].tokens[token_index] for _, _, line_index, token_index in members]
+            text = " ".join(token[0] for token in tokens)
+            lattice[cell.row][cell.column] = {
+                "text": text,
+                "bbox": _bbox_union([token[1] for token in tokens]) if tokens else None,
+                "rowspan": cell.row_span,
+                "colspan": cell.column_span,
+                "cell_bbox": box_in_points(cell.bbox),
+            }
+            for row in range(cell.row, cell.row + cell.row_span):
+                for column in range(cell.column, cell.column + cell.column_span):
+                    if (row, column) != (cell.row, cell.column):
+                        lattice[row][column] = {"text": "", "bbox": None, "rowspan": 1, "colspan": 1, "spanned": True}
+            if text:
+                filled_rows.add(cell.row)
+                filled_columns.add(cell.column)
+                used.extend((line_index, token_index) for _, _, line_index, token_index in members)
+        largest_cell = max((len(cell["text"].split()) for row in lattice for cell in row), default=0)
+        if (
+            len(filled_rows) < RULED_TABLE_MIN_FILLED_ROWS
+            or len(filled_columns) < RULED_TABLE_MIN_FILLED_COLUMNS
+            or largest_cell > RULED_TABLE_MAX_CELL_TOKENS
+        ):
+            stats["left_as_text"] = stats.get("left_as_text", 0) + 1
+            continue
+        for line_index, token_index in (*used, *rule_tokens.get(candidate_index, ())):
+            consumed.setdefault(line_index, set()).add(token_index)
+        stats["rule_glyphs_dropped"] = stats.get("rule_glyphs_dropped", 0) + len(rule_tokens.get(candidate_index, ()))
+        headers, rows = lattice[0], lattice[1:]
+        tables.append(StructuredElement(
+            element_id=f"ocr-ruled-table-{page_result.page_index}-{len(tables)}",
+            type=StructuredElementType.TABLE,
+            page_index=page_result.page_index,
+            text="\n".join(" | ".join(cell["text"] for cell in row) for row in lattice),
+            bbox=grid_box,
+            source="tesseract_ocr_structure",
+            confidence=None,
+            data={
+                "headers": headers,
+                "rows": rows,
+                "row_count": len(rows),
+                "column_count": grid.column_count,
+                "reconstruction": "ruled-grid-ocr-table-v1",
+                "layout_bbox": dict(grid_box),
+                "skew_degrees": detection.skew_degrees,
+            },
+        ))
+    stats["recognized"] = stats.get("recognized", 0) + len(tables)
+
+    inside: set[str] = set()
+    reduced: dict[str, _OCRLayoutLine] = {}
+    for line_index, token_indices in consumed.items():
+        line = lines[line_index]
+        if len(token_indices) == len(line.tokens):
+            inside.add(line.line_id)
+            continue
+        kept = tuple(token for index, token in enumerate(line.tokens) if index not in token_indices)
+        reduced[line.line_id] = _OCRLayoutLine(
+            " ".join(token[0] for token in kept),
+            _bbox_union([token[1] for token in kept]),
+            _bbox_union([token[2] for token in kept]),
+            kept,
+            line.line_id,
+        )
+    return tables, inside, reduced
+
+
 def _ocr_structured_elements(
     page_result: PageResult,
     *,
     enable_scanned_table_recognition: bool = False,
     enable_legacy_table_reconstruction: bool = True,
     native_heading_levels: Mapping[str, int] | None = None,
+    enable_ruled_tables: bool = False,
+    ruled_table_stats: dict[str, int] | None = None,
 ) -> list[StructuredElement]:
     """Structure one OCR page.
 
@@ -1172,19 +1377,47 @@ def _ocr_structured_elements(
     heading of the page's native text layer, because size estimates there would
     mostly promote text inside embedded pictures. Scanned pages estimate
     heading levels from the OCR box heights instead.
+
+    ``enable_ruled_tables`` adds tables for the ruled grids found on the page
+    raster (``page_result.ruled_tables``); counts go to ``ruled_table_stats``.
     """
     lines = _ocr_layout_lines(page_result)
     if not lines:
         return _ocr_elements(page_result)
     page_width, page_height = _layout_dimensions(page_result)
     median_height = _median_line_height(lines)
-    heading_levels = {line.line_id: _ocr_heading_level(line, index, lines, page_width, page_height, median_height) for index, line in enumerate(lines)}
     table = None
     table_line_ids: set[str] = set()
     if enable_scanned_table_recognition:
         table, table_line_ids = _aligned_numeric_ocr_table(lines, page_result, median_height)
     if table is None and enable_legacy_table_reconstruction:
         table, table_line_ids = _simple_ocr_table(lines, page_result, median_height)
+    ruled_tables: list[StructuredElement] = []
+    if enable_scanned_table_recognition and enable_ruled_tables and page_result.ruled_tables is not None:
+        stats = ruled_table_stats if ruled_table_stats is not None else {}
+        # Work caps or an error in the detector: counts only, never content.
+        limits = getattr(page_result.ruled_tables, "limits", ()) or ()
+        if limits:
+            stats["limited"] = stats.get("limited", 0) + len(limits)
+        attempt: dict[str, int] = {}
+        try:
+            ruled_tables, ruled_line_ids, reduced_lines = _ruled_ocr_tables(
+                lines,
+                page_result,
+                [table.bbox] if table is not None and table.bbox else [],
+                attempt,
+            )
+        except Exception:
+            # A malformed detection must not fail the page: it stays text.
+            ruled_tables, ruled_line_ids, reduced_lines = [], set(), {}
+            attempt = {"limited": 1}
+        for key, value in attempt.items():
+            stats[key] = stats.get(key, 0) + value
+        if ruled_tables:
+            # Lines inside a table are table text: never headings or paragraphs.
+            table_line_ids = table_line_ids | ruled_line_ids
+            lines = [reduced_lines.get(line.line_id, line) for line in lines]
+    heading_levels = {line.line_id: _ocr_heading_level(line, index, lines, page_width, page_height, median_height) for index, line in enumerate(lines)}
     if native_heading_levels is None:
         size_levels = _ocr_size_heading_levels(lines, table_line_ids, page_height, _ocr_line_confidences(page_result))
     else:
@@ -1297,6 +1530,7 @@ def _ocr_structured_elements(
     flush_paragraph()
     if table is not None:
         elements.append(table)
+    elements.extend(ruled_tables)
     return sorted(elements, key=_element_sort_key)
 
 
@@ -1759,12 +1993,24 @@ class StructuredDocumentProcessor:
                             for element in native
                             if element.type is StructuredElementType.HEADING and element.level
                         }
+                    ruled_stats: dict[str, int] = {}
                     ocr = _ocr_structured_elements(
                         ocr_page,
                         enable_scanned_table_recognition=self.enable_scanned_table_recognition,
                         enable_legacy_table_reconstruction=classification != PageContentClassification.MIXED.value,
                         native_heading_levels=native_headings,
+                        # Ruled grids only on scanned pages: MIXED pages may
+                        # carry native tables for the same rules.
+                        enable_ruled_tables=classification == PageContentClassification.IMAGE_SCAN.value,
+                        ruled_table_stats=ruled_stats,
                     )
+                    # Counts only: cell text is never echoed in warnings.
+                    if ruled_stats.get("recognized"):
+                        warnings.append(f"RULED_TABLES_RECOGNIZED:{ruled_stats['recognized']}:{page_index}")
+                    if ruled_stats.get("left_as_text"):
+                        warnings.append(f"RULED_TABLE_CANDIDATES_LEFT_AS_TEXT:{ruled_stats['left_as_text']}:{page_index}")
+                    if ruled_stats.get("limited"):
+                        warnings.append(f"RULED_TABLE_DETECTION_LIMITED:{ruled_stats['limited']}:{page_index}")
                     if classification == PageContentClassification.TEXT_NATIVE.value or ocr_page.processing_source is PageProcessingSource.NATIVE_EXTRACTION:
                         elements = native + tables
                         processing_source = "NATIVE_EXTRACTION"

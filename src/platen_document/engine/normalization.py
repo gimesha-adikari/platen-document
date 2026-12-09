@@ -91,7 +91,7 @@ def normalize_page_output(
         status = PageStatus.SUCCESS
     else:
         status = PageStatus.PARTIAL
-    return PageResult(page_index=page_index, page_id=output.page_id, geometry=geometry, content_classification=classification, processing_source=processing_source, status=status, text=output.text, tokens=tuple(tokens), lines=tuple(lines), blocks=tuple(blocks), reading_order=reading_order, language=language or LanguageMetadata(), capabilities=frozenset(capabilities), provenance_refs=(output.provenance.producer_id,) if output.provenance else (), validation=Validation(True))
+    return PageResult(page_index=page_index, page_id=output.page_id, geometry=geometry, content_classification=classification, processing_source=processing_source, status=status, text=output.text, tokens=tuple(tokens), lines=tuple(lines), blocks=tuple(blocks), reading_order=reading_order, language=language or LanguageMetadata(), capabilities=frozenset(capabilities), provenance_refs=(output.provenance.producer_id,) if output.provenance else (), validation=Validation(True), ruled_tables=(output.metadata or {}).get("ruled_tables"))
 
 
 def _union(rects: Sequence[Rect]) -> Rect:

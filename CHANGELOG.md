@@ -1,5 +1,77 @@
 # Changelog
 
+## 0.2.5 - 2026-12-09
+
+Summary:
+
+- Ruled tables on scanned pages: with `enable_scanned_table_recognition=True`,
+  tables drawn with ruling lines on `IMAGE_SCAN` pages become table elements.
+- New counts-only warnings `RULED_TABLES_RECOGNIZED:<n>:<page>` and
+  `RULED_TABLE_CANDIDATES_LEFT_AS_TEXT:<n>:<page>` (and
+  `RULED_TABLE_DETECTION_LIMITED:<n>:<page>` when a work cap is hit).
+- Hardening for untrusted rasters: the ruled-table detector never fails a
+  page and caps its work per page (pixels, line bands, line groups, tables,
+  cells, 2 s wall time).
+
+### Added
+
+- **Ruled tables on scanned pages.** With
+  `enable_scanned_table_recognition=True`, tables drawn with ruling lines on
+  `IMAGE_SCAN` pages -- label/value forms, grade tables, small range tables
+  -- become table elements (`data["reconstruction"] ==
+  "ruled-grid-ocr-table-v1"`). A new Pillow-only detector
+  (`platen_document.engine.ruled_tables`) runs once per page on the raster
+  that table-aware OCR already has; it adds no OCR pass and about 0.06 s CPU
+  per 200 dpi page. It corrects a skew of up to 2 degrees, bridges scanner
+  dropouts, adds a missing outer border when at least three rules share their
+  ends and an inner rule crosses them, and detects merged cells from missing
+  inner rules. OCR tokens go to the cell containing their centre; the first
+  grid row is the header row; several tables per page are allowed; lines
+  inside a table are no longer headings or paragraphs. Warnings
+  `RULED_TABLES_RECOGNIZED:<count>:<page>` and
+  `RULED_TABLE_CANDIDATES_LEFT_AS_TEXT:<count>:<page>` carry counts only.
+- `PageResult.ruled_tables`: optional, the detected grids in pixel
+  coordinates of the OCR raster (`RuledTableDetection`). It is `None` unless
+  scanned-table recognition found a grid or hit a work limit, and is omitted
+  from `DocumentResult.to_dict()` when `None`.
+
+### Hardening for untrusted rasters
+
+- `detect_ruled_tables()` never raises: any internal error (including
+  `MemoryError`) returns no grids. The structured step that places OCR words
+  into grids is guarded the same way, so a ruled-table failure never fails a
+  page; the page stays text.
+- Work caps per page: rasters above 12 MP are reduced before analysis (the
+  page pipeline already caps rasters at 10 MP); more than 400 ruling-line
+  bands per orientation, 50,000 raw dark-run bands, 200 line groups,
+  40 tables or 2,500 grid cells, or more than 2 s of wall time, end detection
+  with no grids. `RuledTableDetection.limits` names the caps that were hit.
+- A capped or failed page carries the counts-only warning
+  `RULED_TABLE_DETECTION_LIMITED:<count>:<page>` (`count` is the number of
+  limits hit).
+- Pixel modes: transparent pixels count as white paper (RGBA, LA, palette
+  transparency), and modes without a direct grayscale conversion (LAB) are
+  read through RGB instead of raising.
+- Placing OCR words into cells uses an indexed lookup instead of scanning
+  every cell for every word; grids whose edges a stacked-grid merge left out
+  of order are rejected (`malformed`).
+
+### Conservative rules
+
+- A grid becomes a table only with at least 2 rows and 2 columns that hold
+  text. Single frames, boxed paragraphs, single rows or columns, digit-box
+  strips, underlines and signature lines stay text, and so does a grid with a
+  cell of more than 40 OCR tokens (a boxed paragraph).
+- An aligned-numeric or simple OCR table that overlaps a grid keeps
+  precedence and is emitted unchanged.
+- `MIXED` and rotated pages are not changed.
+- Grid lines are erased before OCR only on pages where the existing
+  long-line erase already runs, so OCR input is unchanged elsewhere.
+
+Unchanged behaviour: the Markdown, structured JSON and OCR JSON of the five
+structure fixtures are byte-identical under the default and the worker
+configuration.
+
 ## 0.2.4 - 2026-12-09
 
 Summary:

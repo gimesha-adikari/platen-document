@@ -9,19 +9,19 @@ dispatching the workflow and PyPI actions are done by the owner.
 > worker's own tests pass against it. 0.2.0 also changes the licence to
 > AGPL-3.0-or-later, so check the worker's licence position before bumping.
 
-## 0. Before you start: the release workflow authorises exactly 0.2.4
+## 0. Before you start: the release workflow authorises exactly 0.2.5
 
 `.github/workflows/release.yml` deliberately allow-lists one version, written as
 a literal in each gate. Both gate scripts and the manifest step fail closed
-unless the version is exactly `0.2.4`, and
-`tests/test_release_workflow_security.py` asserts that `0.2.4` is accepted and
-that every other version (including `0.2.3`, `0.2.2`, `0.2.1`, `0.2.0`, `0.1.11`
-and `0.3.0`) is rejected. The `fix/scan-watermark-headings-junk` branch carries
-that change for 0.2.4.
+unless the version is exactly `0.2.5`, and
+`tests/test_release_workflow_security.py` asserts that `0.2.5` is accepted and
+that every other version (including `0.2.4`, `0.2.3`, `0.2.2`, `0.2.1`, `0.2.0`,
+`0.1.11` and `0.3.0`) is rejected. The `feat/ruled-scanned-tables` branch
+carries that change for 0.2.5.
 
 The repeated literal pins are an explicit approval gate, not duplication to
 remove. Do not replace them with a shared constant or derive them from
-`pyproject.toml`. The next release (for example 0.2.5) must repeat the same
+`pyproject.toml`. The next release (for example 0.2.6) must repeat the same
 explicit change in its own reviewed change: replace the literal version in the
 workflow and in the test together, and leave the legacy `0.1.8` CI-candidate
 strings alone.
