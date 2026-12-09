@@ -13,6 +13,8 @@ from dataclasses import dataclass
 
 from PIL import Image, ImageDraw, ImageOps
 
+from .ruled_tables import RuledTableDetection, detect_ruled_tables, erase_segments
+
 
 _DARK_PIXEL_THRESHOLD = 190
 _MIN_LINE_COVERAGE = 0.20
@@ -182,4 +184,40 @@ def prepare_table_ocr_image(image: Image.Image) -> tuple[Image.Image, RulingLine
     return prepared, grid
 
 
-__all__ = ["RulingLineGrid", "detect_ruling_line_grid", "prepare_table_ocr_image"]
+@dataclass(frozen=True)
+class TableOCRPreparation:
+    """The image one table-aware OCR pass reads, and what was found on it.
+
+    ``single_block`` keeps the historical rule: Tesseract switches to
+    ``--psm 6`` only when the long-line grid of :func:`prepare_table_ocr_image`
+    is present. ``ruled_tables`` is the ruled-table detection of the same
+    raster (pixel coordinates of the input image); its grid segments are also
+    erased, so table rules do not reach OCR as ``|`` or ``l`` tokens.
+    """
+
+    image: Image.Image
+    single_block: bool
+    ruled_tables: RuledTableDetection
+
+
+def prepare_table_ocr(image: Image.Image) -> TableOCRPreparation:
+    """Run both detectors once on the page raster and erase their lines.
+
+    The input image object is returned unchanged when neither detector found
+    anything to erase, so ordinary OCR keeps its exact pixels.
+    """
+
+    prepared, grid = prepare_table_ocr_image(image)
+    detection = detect_ruled_tables(image)
+    if detection.segments:
+        prepared = erase_segments(prepared, detection)
+    return TableOCRPreparation(prepared, grid is not None, detection)
+
+
+__all__ = [
+    "RulingLineGrid",
+    "TableOCRPreparation",
+    "detect_ruling_line_grid",
+    "prepare_table_ocr",
+    "prepare_table_ocr_image",
+]
