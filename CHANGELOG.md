@@ -1,5 +1,45 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Ruled tables on scanned pages.** With
+  `enable_scanned_table_recognition=True`, tables drawn with ruling lines on
+  `IMAGE_SCAN` pages -- label/value forms, grade tables, small range tables
+  -- become table elements (`data["reconstruction"] ==
+  "ruled-grid-ocr-table-v1"`). A new Pillow-only detector
+  (`platen_document.engine.ruled_tables`) runs once per page on the raster
+  that table-aware OCR already has; it adds no OCR pass and about 0.06 s CPU
+  per 200 dpi page. It corrects a skew of up to 2 degrees, bridges scanner
+  dropouts, adds a missing outer border when at least three rules share their
+  ends and an inner rule crosses them, and detects merged cells from missing
+  inner rules. OCR tokens go to the cell containing their centre; the first
+  grid row is the header row; several tables per page are allowed; lines
+  inside a table are no longer headings or paragraphs. Warnings
+  `RULED_TABLES_RECOGNIZED:<count>:<page>` and
+  `RULED_TABLE_CANDIDATES_LEFT_AS_TEXT:<count>:<page>` carry counts only.
+- `PageResult.ruled_tables`: optional, the detected grids in pixel
+  coordinates of the OCR raster (`RuledTableDetection`). It is `None` unless
+  scanned-table recognition found a grid and is omitted from
+  `DocumentResult.to_dict()` when `None`.
+
+### Conservative rules
+
+- A grid becomes a table only with at least 2 rows and 2 columns that hold
+  text. Single frames, boxed paragraphs, single rows or columns, digit-box
+  strips, underlines and signature lines stay text, and so does a grid with a
+  cell of more than 40 OCR tokens (a boxed paragraph).
+- An aligned-numeric or simple OCR table that overlaps a grid keeps
+  precedence and is emitted unchanged.
+- `MIXED` and rotated pages are not changed.
+- Grid lines are erased before OCR only on pages where the existing
+  long-line erase already runs, so OCR input is unchanged elsewhere.
+
+Unchanged behaviour: the Markdown, structured JSON and OCR JSON of the five
+structure fixtures are byte-identical under the default and the worker
+configuration.
+
 ## 0.2.4 - 2026-12-09
 
 Summary:

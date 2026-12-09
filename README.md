@@ -296,7 +296,17 @@ structured = processor.extract_document(
 ```
 
 This path removes detected long ruling lines before the same OCR pass and
-reconstructs conservative aligned numeric rows.
+reconstructs conservative aligned numeric rows. On scanned (`IMAGE_SCAN`)
+pages it also turns tables drawn with ruling lines -- forms, grade tables,
+small range tables -- into table elements: the grid is detected once on the
+page raster (Pillow only, no extra OCR pass), each OCR word goes to the cell
+containing its centre, and the first grid row is the header row. Several
+tables per page are supported.
+
+Grids stay text unless their text fills at least two rows and two columns;
+boxed paragraphs, single frames, underlines and signature lines are never
+tables. An aligned numeric table that overlaps a grid keeps precedence.
+Warnings report counts only.
 
 It is designed for bounded, clearly structured scanned tables rather than
 arbitrary table recognition.

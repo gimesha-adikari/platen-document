@@ -76,7 +76,9 @@ password/password-file, progress, output format and engine configuration.
 
 Structured/Markdown support language, routing and engine configuration.
 The Markdown command can disable page break markers with --no-page-breaks.
-The structured processor supports optional scanned table recognition.
+The structured processor supports optional scanned table recognition
+(`--scanned-table-recognition`): aligned numeric OCR rows and, on scanned
+pages, tables drawn with ruling lines.
 
 Searchable PDF supports language configuration and engine settings. Its
 public SDK method does not have a routing-policy parameter.
