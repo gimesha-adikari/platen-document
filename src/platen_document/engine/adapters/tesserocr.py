@@ -33,7 +33,7 @@ from ..contracts import UnnormalizedPageOutput
 from ..errors import ConfigurationError, EngineUnavailableError, TessdataMissingError
 from ..geometry import PreparedRaster
 from ..language_policy import LanguagePolicyError, OCRLanguagePolicy
-from ..table_ocr import prepare_table_ocr_image
+from ..table_ocr import prepare_table_ocr
 from .base import EngineAdapter, EngineAvailability, provenance_from_description
 
 ENGINE_ID = "tesserocr_v2"
@@ -385,11 +385,13 @@ class TesserocrAdapter(EngineAdapter):
         tesserocr = _load_tesserocr()
         ocr_image = raster.image
         psm = self.psm
-        table_grid = None
+        ruled_tables = None
         # Same upright-only contract as the system-Tesseract adapter.
         if self.table_aware_ocr and raster.geometry.rotation == 0:
-            ocr_image, table_grid = prepare_table_ocr_image(raster.image)
-            if table_grid is not None:
+            preparation = prepare_table_ocr(raster.image)
+            ocr_image = preparation.image
+            ruled_tables = preparation.ruled_tables if preparation.ruled_tables.grids else None
+            if preparation.single_block:
                 psm = _PSM_SINGLE_BLOCK
         if psm in _PSM_WITH_ORIENTATION and not (self._resolution and self._resolution.orientation_present):
             psm = _PSM_WITHOUT_ORIENTATION[psm]
@@ -440,6 +442,7 @@ class TesserocrAdapter(EngineAdapter):
                 "detected_rotation_ccw_degrees": degrees[0] if len(degrees) == 1 else (None if degrees else 0),
                 "detected_rotation_ccw_degrees_seen": degrees,
                 "deskew_angle_radians": deskew,
+                **({"ruled_tables": ruled_tables} if ruled_tables is not None else {}),
             },
         )
 

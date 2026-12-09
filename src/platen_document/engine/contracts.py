@@ -203,6 +203,11 @@ class PageResult:
     validation: Validation = field(default_factory=lambda: Validation(True))
     failure_code: str | None = None
     failure_message: str | None = None
+    # Ruled-table grids detected on this page's raster by table-aware OCR
+    # (engine.ruled_tables.RuledTableDetection, pixel coordinates of the OCR
+    # raster). None unless scanned-table recognition found a grid; omitted
+    # from to_dict() when None, so existing JSON is unchanged.
+    ruled_tables: Any = field(default=None, compare=False, repr=False)
 
     @property
     def tokens_by_id(self) -> dict[str, OCRToken]:
@@ -238,7 +243,12 @@ class DocumentResult:
                 return {key: convert(item) for key, item in asdict(value).items()}
             return value
 
-        return convert(self)
+        result = convert(self)
+        for page in result.get("pages", ()):
+            # Pages without ruled-table grids keep their historical JSON shape.
+            if page.get("ruled_tables") is None:
+                page.pop("ruled_tables", None)
+        return result
 
 
 def capability_names(values: set[Enum] | frozenset[Enum] | tuple[Enum, ...]) -> frozenset[str]:

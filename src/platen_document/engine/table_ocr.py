@@ -200,16 +200,22 @@ class TableOCRPreparation:
     ruled_tables: RuledTableDetection
 
 
+# Erase ruled-grid segments even on pages without the long-line grid. Off:
+# grid segments are erased only together with the historical long-line erase,
+# so pages that OCR read unchanged before still reach Tesseract unchanged.
+ERASE_RULED_GRIDS_WITHOUT_LONG_LINES = False
+
+
 def prepare_table_ocr(image: Image.Image) -> TableOCRPreparation:
     """Run both detectors once on the page raster and erase their lines.
 
-    The input image object is returned unchanged when neither detector found
-    anything to erase, so ordinary OCR keeps its exact pixels.
+    The input image object is returned unchanged when nothing is erased, so
+    ordinary OCR keeps its exact pixels.
     """
 
     prepared, grid = prepare_table_ocr_image(image)
     detection = detect_ruled_tables(image)
-    if detection.segments:
+    if detection.segments and (grid is not None or ERASE_RULED_GRIDS_WITHOUT_LONG_LINES):
         prepared = erase_segments(prepared, detection)
     return TableOCRPreparation(prepared, grid is not None, detection)
 
