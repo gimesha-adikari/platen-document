@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **AUTO language detection no longer fails pages it cannot identify.** With
+  `language="auto"`, a page that gave no usable language evidence (a blank
+  scanned page, or text with no detectable script, such as numbers only) raised
+  `LanguageDetectionUncertainError`. The page was marked `FAILED`, the
+  structured result's validation reported `OCR_PAGE_FAILED`, and consumers that
+  require a valid result rejected the whole document. Such a page is now
+  recognized with the languages AUTO detected on the document's other pages
+  (most frequent first, at most three), or English when no page had a detected
+  language:
+  - a page with no recognized text settles exactly as with an explicit
+    language (`BLANK` in the structured result) and gets no extra warning;
+  - a page with text keeps it and gets the warning
+    `LANGUAGE_DETECTION_UNCERTAIN:<page index>` in the structured result and
+    the Markdown facade's `warnings`.
+
+  The page's language metadata stays honest: status `UNDETERMINED`, no
+  detected languages, and the detector's reason, scripts and confidence. These
+  pages are recognized after the document's other pages, so in AUTO mode their
+  progress callback arrives last; results keep page order. Pages with
+  conflicting script evidence (status `UNCERTAIN`) still fail as before.
+  Explicit-language results are unchanged.
+
 ## 0.2.2
 
 ### Added

@@ -32,7 +32,9 @@ has no data. If no engine is available the error lists each engine's reason.
 Known limits of the selection:
 
 * `language="auto"` (AUTO language detection) still probes with the **system**
-  Tesseract, so it needs a system installation.
+  Tesseract, so it needs a system installation. A page AUTO cannot identify is
+  recognized with the system Tesseract and the other pages' languages (see the
+  README, "Pages AUTO language detection cannot identify").
 * `tesserocr_v2` takes part in the opt-in page parallelism
   (`max_parallel_pages`, still capped by `GLOBAL_TESSERACT_CAPACITY`).
 * The structured-document fallback adapter and AUTO language catalogue still use
