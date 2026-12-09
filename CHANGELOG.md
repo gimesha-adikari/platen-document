@@ -1,6 +1,18 @@
 # Changelog
 
-## Unreleased
+## 0.2.4 - 2026-12-09
+
+Summary:
+
+- Scanner-app watermarks no longer turn scans into `MIXED` pages.
+- Repeated scanner-app stamps are removed from structured output.
+- Table rows and form lines are no longer OCR headings.
+- Low-confidence OCR noise lines are dropped from structured output.
+
+Changed behaviour with the default configuration: in the `scanned` test
+fixture, the table rows "Region Staff Sites" and "North 41 6" are no longer
+headings and are now joined in one paragraph (an accepted result of the
+heading word-gap guard). The worker configuration is unaffected.
 
 ### Fixed
 
