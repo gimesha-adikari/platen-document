@@ -1739,6 +1739,14 @@ class StructuredDocumentProcessor:
                         page_caps.add("LISTS")
                     if classification in {PageContentClassification.IMAGE_SCAN.value, PageContentClassification.MIXED.value} and not table_elements:
                         warnings.append(f"TABLE_STRUCTURE_UNAVAILABLE:{page_index}")
+                    if (
+                        elements
+                        and ocr_page.language.requested_mode == "AUTO"
+                        and ocr_page.language.language_status == "UNDETERMINED"
+                    ):
+                        # AUTO found no language evidence on this page; its text
+                        # was recognized with the other pages' languages.
+                        warnings.append(f"LANGUAGE_DETECTION_UNCERTAIN:{page_index}")
                     page_warnings = tuple(warning for warning in warnings if warning.endswith(f":{page_index}"))
                     reading_order = tuple(element.element_id for element in elements)
                     geometry = {"width": ocr_page.geometry.width, "height": ocr_page.geometry.height, "rotation": ocr_page.geometry.rotation, "coordinate_space": ocr_page.geometry.coordinate_space}
