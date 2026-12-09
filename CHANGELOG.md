@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Scanner-app watermarks no longer turn scans into MIXED pages.** A scan
+  whose only native text is a short stamp in a page margin (for example a
+  scanner app's name next to its logo) was classified `MIXED`, so its
+  structured output used the MIXED path: pdfplumber tables (an empty 1x4
+  table on such a scan), no OCR table reconstruction and no OCR heading
+  sizes. Such a page is now `IMAGE_SCAN` (reason
+  `SCAN_IMAGE_WITH_MARGINAL_NATIVE_TEXT`) when all of these hold: at most 20
+  native characters, every native word within 6% of the nearest page edge,
+  native words covering under 1% of the page, and one image covering at least
+  70% of it. OCR still runs on the rendered page and the native text layer is
+  kept. A near-full-page picture whose only text is a short caption in that
+  edge band is treated the same way, like the same picture without a caption.
+- **Repeated scanner-app stamps are removed from structured output.** When
+  the same short native span (at most 20 characters) with a small image next
+  to it sits at the same place (within 1% of the page size, measured from the
+  nearest corner) on at least 3 pages and at least 60% of a document's pages,
+  the OCR tokens inside the span and logo boxes are dropped from that
+  document's `IMAGE_SCAN` pages before structuring. Documents under 3 pages,
+  repeated text without an image next to it (such as a company name in the
+  footer), and page numbers are not affected. The PDF and searchable-PDF
+  output are unchanged.
+
 ## 0.2.3 - 2026-12-09
 
 ### Fixed

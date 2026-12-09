@@ -45,6 +45,7 @@ from .geometry import PreparedRaster, effective_raster_limit, raster_env_int, ra
 from .orchestration import OCRV2Worker
 from .adapters.tesseract import TesseractAdapter
 from .errors import check_pdf_password
+from .watermark import collect_page_marks, drop_watermark_tokens, repeated_watermark_boxes
 
 
 STRUCTURED_SCHEMA_VERSION = "ocr_v2_structured_document.v1"
@@ -1651,6 +1652,9 @@ class StructuredDocumentProcessor:
                     or _normalized_heading_text(element.text) in seen
                 ]
 
+            # A scanner-app stamp repeated across the document is dropped from
+            # the OCR lines of scanned pages (see engine/watermark.py).
+            watermark_boxes = repeated_watermark_boxes([collect_page_marks(pdf_page) for pdf_page in document])
             ranked_pages = _rank_native_heading_levels(
                 [
                     ranking_input(elements, ocr_page) if used else []
@@ -1671,6 +1675,8 @@ class StructuredDocumentProcessor:
                     if cancellation_check:
                         cancellation_check()
                     classification = ocr_page.content_classification.value
+                    if classification == PageContentClassification.IMAGE_SCAN.value and page_index in watermark_boxes:
+                        ocr_page, _ = drop_watermark_tokens(ocr_page, watermark_boxes[page_index])
                     native = native_pages[page_index]
                     tables: list[StructuredElement] = []
                     if classification in {PageContentClassification.TEXT_NATIVE.value, PageContentClassification.MIXED.value} and not plumber_attempted:
