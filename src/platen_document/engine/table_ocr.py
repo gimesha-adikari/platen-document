@@ -214,9 +214,15 @@ def prepare_table_ocr(image: Image.Image) -> TableOCRPreparation:
     """
 
     prepared, grid = prepare_table_ocr_image(image)
+    # detect_ruled_tables never raises; it returns no grids on any error,
+    # work cap or time-budget overrun (see RuledTableDetection.limits).
     detection = detect_ruled_tables(image)
     if detection.segments and (grid is not None or ERASE_RULED_GRIDS_WITHOUT_LONG_LINES):
-        prepared = erase_segments(prepared, detection)
+        try:
+            prepared = erase_segments(prepared, detection)
+        except Exception:
+            # Keep the long-line erase only; OCR still reads the page.
+            pass
     return TableOCRPreparation(prepared, grid is not None, detection)
 
 

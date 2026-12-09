@@ -26,12 +26,19 @@ Coordinates are pixels of the supplied image. When a skew was corrected, cells
 are axis-aligned in the grid frame; :meth:`RuledTableDetection.to_grid_frame`
 maps an image point into it and :meth:`RuledTableDetection.to_image_frame`
 maps back.
+
+Page rasters come from untrusted uploads, so :func:`detect_ruled_tables` never
+raises and bounds its work: rasters above :data:`MAX_ANALYSIS_PIXELS` are
+reduced first, and too many line bands, line groups, tables or cells, a
+wall-time budget overrun, or any internal error end detection with no grids.
+The caps that were hit are named in :attr:`RuledTableDetection.limits`.
 """
 
 from __future__ import annotations
 
 import math
 import re
+import time
 from dataclasses import dataclass, field
 
 from PIL import Image, ImageOps
@@ -74,6 +81,34 @@ SKEW_SAMPLE_WIDTH = 500
 # Rasters larger than this (longer side) are reduced first to bound CPU.
 MAX_PROCESSING_DIMENSION = 2600
 OTSU_MIN, OTSU_MAX = 64, 200
+
+# -- work limits (untrusted rasters) -----------------------------------------------------
+# Rasters with more pixels are first reduced by an integer factor, so the
+# grayscale copy stays small. The page pipeline already caps rasters at 10 MP
+# (geometry.HARD_MAX_RASTER_PIXELS), so only direct callers reach this cap.
+MAX_ANALYSIS_PIXELS = 12_000_000
+# Ruling-line bands kept per orientation. Real forms have well under 200; a
+# page of hatching or graph paper has many more and is not a table.
+MAX_SEGMENTS = 400
+# Raw dark-run bands per orientation before the fill check (noise, halftone).
+MAX_RAW_BANDS = 50_000
+# Connected line groups before stacked sub-grids are merged.
+MAX_LINE_GROUPS = 200
+# Tables emitted per page, and grid positions (rows x columns) per grid and
+# over all grids of a page.
+MAX_TABLES = 40
+MAX_CELLS = 2_500
+# Wall-time budget for one page; an overrun ends detection with no grids.
+DEFAULT_TIME_BUDGET_SECONDS = 2.0
+# How often (in scan rows) the band scan checks the budget.
+_BUDGET_CHECK_ROWS = 64
+# Names used in RuledTableDetection.limits (fixed vocabulary, no page content).
+LIMIT_PIXELS = "pixels"
+LIMIT_SEGMENTS = "segments"
+LIMIT_TABLES = "tables"
+LIMIT_CELLS = "cells"
+LIMIT_TIME = "time"
+LIMIT_ERROR = "error"
 
 Box = tuple[int, int, int, int]  # x0, y0, x1, y1 (inclusive pixel bounds)
 
@@ -145,6 +180,9 @@ class RuledTableDetection:
     segments: tuple[RuledSegment, ...] = ()
     # Candidate groups that were not emitted, by reason (counts only).
     rejected: tuple[tuple[str, int], ...] = ()
+    # Work limits hit on this raster (LIMIT_* names, sorted). Any limit other
+    # than LIMIT_PIXELS means detection stopped and ``grids`` is empty.
+    limits: tuple[str, ...] = ()
 
     def _rotation(self) -> tuple[float, float, float, float]:
         radians = math.radians(self.skew_degrees)
@@ -167,7 +205,50 @@ class RuledTableDetection:
         return cx + dx * cos - dy * sin, cy + dx * sin + dy * cos
 
 
+# -- work budget -----------------------------------------------------------------------
+
+class _LimitExceeded(Exception):
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+class _Budget:
+    """Wall-time deadline plus the names of caps hit so far."""
+
+    def __init__(self, seconds: float | None) -> None:
+        self.deadline = None if seconds is None else time.monotonic() + max(0.0, seconds)
+        self.hits: set[str] = set()
+
+    def check(self) -> None:
+        if self.deadline is not None and time.monotonic() > self.deadline:
+            raise _LimitExceeded(LIMIT_TIME)
+
+    def require(self, within_limit: bool, reason: str) -> None:
+        if not within_limit:
+            raise _LimitExceeded(reason)
+        self.check()
+
+
+_NO_BUDGET = _Budget(None)
+
+
 # -- image helpers ---------------------------------------------------------------------
+
+def _grayscale(image: Image.Image) -> Image.Image:
+    """``L`` copy of any Pillow mode; transparent pixels count as white paper."""
+    has_alpha = image.mode in {"RGBA", "LA", "PA", "RGBa", "La"} or (image.mode == "P" and "transparency" in image.info)
+    if has_alpha:
+        # One-byte channels only: gray over white paper, weighted by alpha.
+        gray, alpha = image.convert("LA").split()
+        return Image.composite(gray, Image.new("L", image.size, 255), alpha)
+    try:
+        return ImageOps.grayscale(image)
+    except ValueError:
+        # Modes without a direct conversion (e.g. LAB) go through RGB when
+        # Pillow can; otherwise the caller's error guard ends detection.
+        return image.convert("RGB").convert("L")
+
 
 def otsu_threshold(gray: Image.Image) -> int:
     """Otsu's threshold of an ``L`` image, clamped to a sane range."""
@@ -240,6 +321,7 @@ def _line_bands(
     horizontal: bool,
     min_length: int,
     max_thickness: int,
+    budget: _Budget = _NO_BUDGET,
 ) -> list[RuledSegment]:
     scan = binary if horizontal else binary.transpose(Image.Transpose.TRANSPOSE)
     width, height = scan.size
@@ -259,6 +341,8 @@ def _line_bands(
     open_bands: list[list[int]] = []  # [p0, p1, s0, s1]
     closed: list[list[int]] = []
     for row in range(height):
+        if row % _BUDGET_CHECK_ROWS == 0:
+            budget.require(len(closed) + len(open_bands) <= MAX_RAW_BANDS, LIMIT_SEGMENTS)
         line = data[row * small_width:(row + 1) * small_width]
         runs = [
             (int(match.start() * scale), int(math.ceil(match.end() * scale)) - 1)
@@ -282,9 +366,12 @@ def _line_bands(
             else:
                 open_bands.append([row, row, start, end])
     closed.extend(open_bands)
+    budget.require(len(closed) <= MAX_RAW_BANDS, LIMIT_SEGMENTS)
 
     segments: list[RuledSegment] = []
-    for p0, p1, s0, s1 in closed:
+    for index, (p0, p1, s0, s1) in enumerate(closed):
+        if index % 256 == 0:
+            budget.check()
         s1 = min(s1, width - 1)
         if p1 - p0 + 1 > max_thickness or s1 - s0 + 1 < min_length:
             continue
@@ -293,6 +380,7 @@ def _line_bands(
         if filled < MIN_BAND_FILL * len(strip):
             continue
         segments.append(RuledSegment("h" if horizontal else "v", p0, p1, s0, s1))
+        budget.require(len(segments) <= MAX_SEGMENTS, LIMIT_SEGMENTS)
     return segments
 
 
@@ -318,7 +406,7 @@ def _cluster(values: list[float], tol: int) -> list[list[int]]:
     return clusters
 
 
-def _synthesize_borders(lines: list[RuledSegment], crossing: list[RuledSegment], tol: int) -> list[RuledSegment]:
+def _synthesize_borders(lines: list[RuledSegment], crossing: list[RuledSegment], tol: int, budget: _Budget = _NO_BUDGET) -> list[RuledSegment]:
     """Missing outer borders of tables drawn without them.
 
     When at least three parallel ``lines`` share both ends (within ``tol``) and
@@ -328,6 +416,7 @@ def _synthesize_borders(lines: list[RuledSegment], crossing: list[RuledSegment],
     added: list[RuledSegment] = []
     orientation = "v" if lines and lines[0].orientation == "h" else "h"
     for cross in crossing:
+        budget.check()
         crossed = [line for line in lines if _crosses_inside(line, cross, tol)]
         if len(crossed) < 3:
             continue
@@ -358,9 +447,10 @@ def _synthesize_borders(lines: list[RuledSegment], crossing: list[RuledSegment],
     return added
 
 
-def _prune(horizontal: list[RuledSegment], vertical: list[RuledSegment], tol: int) -> tuple[list[RuledSegment], list[RuledSegment]]:
+def _prune(horizontal: list[RuledSegment], vertical: list[RuledSegment], tol: int, budget: _Budget = _NO_BUDGET) -> tuple[list[RuledSegment], list[RuledSegment]]:
     """Keep lines that touch at least two perpendicular lines (to a fixpoint)."""
     while True:
+        budget.check()
         kept_h = [h for h in horizontal if sum(_touches(h, v, tol) for v in vertical) >= 2]
         kept_v = [v for v in vertical if sum(_touches(h, v, tol) for h in kept_h) >= 2]
         if len(kept_h) == len(horizontal) and len(kept_v) == len(vertical):
@@ -368,7 +458,7 @@ def _prune(horizontal: list[RuledSegment], vertical: list[RuledSegment], tol: in
         horizontal, vertical = kept_h, kept_v
 
 
-def _groups(horizontal: list[RuledSegment], vertical: list[RuledSegment], tol: int) -> list[tuple[list[RuledSegment], list[RuledSegment]]]:
+def _groups(horizontal: list[RuledSegment], vertical: list[RuledSegment], tol: int, budget: _Budget = _NO_BUDGET) -> list[tuple[list[RuledSegment], list[RuledSegment]]]:
     parent = list(range(len(horizontal) + len(vertical)))
 
     def find(index: int) -> int:
@@ -378,6 +468,7 @@ def _groups(horizontal: list[RuledSegment], vertical: list[RuledSegment], tol: i
         return index
 
     for h_index, h in enumerate(horizontal):
+        budget.check()
         for v_index, v in enumerate(vertical):
             if _touches(h, v, tol):
                 parent[find(h_index)] = find(len(horizontal) + v_index)
@@ -424,9 +515,10 @@ def _lattice(horizontal: list[RuledSegment], vertical: list[RuledSegment], tol: 
     return _Lattice(rows, columns, horizontal, vertical, sum(segment.synthetic for segment in (*horizontal, *vertical)))
 
 
-def _trim_open_edges(lattice: _Lattice, tol: int) -> None:
+def _trim_open_edges(lattice: _Lattice, tol: int, budget: _Budget = _NO_BUDGET) -> None:
     """Drop outer rows/columns whose outer border is not drawn."""
     while len(lattice.rows) >= 3 and len(lattice.columns) >= 3:
+        budget.check()
         rows, columns = lattice.rows, lattice.columns
         coverage = {
             "top": sum(_covered(lattice.horizontal, rows[0], columns[j], columns[j + 1], tol) for j in range(len(columns) - 1)) / (len(columns) - 1),
@@ -447,9 +539,10 @@ def _trim_open_edges(lattice: _Lattice, tol: int) -> None:
             lattice.columns = columns[:-1]
 
 
-def _cells(lattice: _Lattice, tol: int) -> list[RuledCell]:
+def _cells(lattice: _Lattice, tol: int, budget: _Budget = _NO_BUDGET) -> list[RuledCell]:
     rows, columns = lattice.rows, lattice.columns
     row_count, column_count = len(rows) - 1, len(columns) - 1
+    budget.require(row_count * column_count <= MAX_CELLS, LIMIT_CELLS)
     parent = list(range(row_count * column_count))
 
     def find(index: int) -> int:
@@ -459,6 +552,7 @@ def _cells(lattice: _Lattice, tol: int) -> list[RuledCell]:
         return index
 
     for i in range(row_count):
+        budget.check()
         for j in range(column_count - 1):
             if not _covered(lattice.vertical, columns[j + 1], rows[i], rows[i + 1], tol):
                 parent[find(i * column_count + j)] = find(i * column_count + j + 1)
@@ -490,24 +584,25 @@ def _cells(lattice: _Lattice, tol: int) -> list[RuledCell]:
     return sorted(cells, key=lambda cell: (cell.row, cell.column))
 
 
-def _grid_from_lattice(lattice: _Lattice, tol: int) -> RuledTableGrid:
+def _grid_from_lattice(lattice: _Lattice, tol: int, budget: _Budget = _NO_BUDGET) -> RuledTableGrid:
     rows = tuple(int(round(value)) for value in lattice.rows)
     columns = tuple(int(round(value)) for value in lattice.columns)
     return RuledTableGrid(
         bbox=(columns[0], rows[0], columns[-1], rows[-1]),
         row_edges=rows,
         column_edges=columns,
-        cells=tuple(_cells(lattice, tol)),
+        cells=tuple(_cells(lattice, tol, budget)),
         synthesized_borders=lattice.synthesized,
     )
 
 
-def _merge_stacked(lattices: list[_Lattice], tol: int) -> list[_Lattice]:
+def _merge_stacked(lattices: list[_Lattice], tol: int, budget: _Budget = _NO_BUDGET) -> list[_Lattice]:
     """Merge sub-grids that share an edge and have the same column (or row) edges."""
     merged = True
     while merged:
         merged = False
         for a_index, a in enumerate(lattices):
+            budget.check()
             for b_index, b in enumerate(lattices):
                 if a_index == b_index:
                     continue
@@ -530,45 +625,98 @@ def _merge_stacked(lattices: list[_Lattice], tol: int) -> list[_Lattice]:
     return lattices
 
 
-def detect_ruled_tables(image: Image.Image) -> RuledTableDetection:
-    """Detect ruled tables on a page raster. Pure function of the pixels."""
-    width, height = image.size
-    gray = ImageOps.grayscale(image)
+def detect_ruled_tables(
+    image: Image.Image,
+    *,
+    time_budget: float | None = DEFAULT_TIME_BUDGET_SECONDS,
+) -> RuledTableDetection:
+    """Detect ruled tables on a page raster. Pure function of the pixels.
+
+    Never raises: an internal error, a work cap (:data:`MAX_SEGMENTS`,
+    :data:`MAX_LINE_GROUPS`, :data:`MAX_TABLES`, :data:`MAX_CELLS`) or a
+    ``time_budget`` overrun (wall seconds; ``None`` disables it) returns a
+    detection with no grids whose ``limits`` names what stopped it.
+    """
+    try:
+        width, height = (int(value) for value in image.size)
+    except Exception:
+        return RuledTableDetection(0, 0, limits=(LIMIT_ERROR,))
+    budget = _Budget(time_budget)
+    try:
+        return _detect(image, width, height, budget)
+    except _LimitExceeded as exc:
+        return RuledTableDetection(width, height, limits=tuple(sorted(budget.hits | {exc.reason})))
+    except Exception:
+        # Includes MemoryError: a hostile raster must never fail the page.
+        return RuledTableDetection(width, height, limits=tuple(sorted(budget.hits | {LIMIT_ERROR})))
+
+
+def _strictly_increasing(values: list[float]) -> bool:
+    return all(b > a for a, b in zip(values, values[1:]))
+
+
+def _detect(image: Image.Image, width: int, height: int, budget: _Budget) -> RuledTableDetection:
+    if width < 2 or height < 2:
+        return RuledTableDetection(width, height)
+    source = image
+    pixels = width * height
+    if pixels > MAX_ANALYSIS_PIXELS:
+        # Reduce first (integer box factor) so the grayscale copy is small.
+        budget.hits.add(LIMIT_PIXELS)
+        factor = int(math.ceil(math.sqrt(pixels / float(MAX_ANALYSIS_PIXELS))))
+        try:
+            source = image.reduce(factor)
+        except (ValueError, NotImplementedError):
+            source = image.resize((max(1, width // factor), max(1, height // factor)), Image.Resampling.NEAREST)
+    gray = _grayscale(source)
     scale = 1.0
     if max(width, height) > MAX_PROCESSING_DIMENSION:
         scale = MAX_PROCESSING_DIMENSION / float(max(width, height))
         gray = gray.resize((max(1, int(width * scale)), max(1, int(height * scale))), Image.Resampling.BOX)
+    elif gray.size != (width, height):
+        # Unreachable with the default caps (MAX_ANALYSIS_PIXELS implies a side
+        # above MAX_PROCESSING_DIMENSION); keeps the coordinate contract anyway.
+        gray = gray.resize((width, height), Image.Resampling.BOX)
+    budget.check()
     binary = binarize(gray, otsu_threshold(gray))
     skew = estimate_skew(binary)
     if skew:
         binary = binary.rotate(skew, resample=Image.Resampling.NEAREST, fillcolor=255)
+    budget.check()
     work_width, work_height = binary.size
     tol = max(MIN_TOUCH, int(round(TOUCH_FRACTION * max(work_width, work_height))))
     max_thickness = max(MIN_MAX_THICKNESS, int(round(MAX_THICKNESS_FRACTION * min(work_width, work_height))))
-    horizontal = _line_bands(binary, horizontal=True, min_length=int(MIN_HORIZONTAL_FRACTION * work_width), max_thickness=max_thickness)
-    vertical = _line_bands(binary, horizontal=False, min_length=int(MIN_VERTICAL_FRACTION * work_height), max_thickness=max_thickness)
+    horizontal = _line_bands(binary, horizontal=True, min_length=int(MIN_HORIZONTAL_FRACTION * work_width), max_thickness=max_thickness, budget=budget)
+    vertical = _line_bands(binary, horizontal=False, min_length=int(MIN_VERTICAL_FRACTION * work_height), max_thickness=max_thickness, budget=budget)
 
-    synthetic_v = _synthesize_borders(horizontal, vertical, tol)
-    synthetic_h = _synthesize_borders(vertical, horizontal, tol)
-    horizontal, vertical = _prune(horizontal + synthetic_h, vertical + synthetic_v, tol)
+    synthetic_v = _synthesize_borders(horizontal, vertical, tol, budget)
+    synthetic_h = _synthesize_borders(vertical, horizontal, tol, budget)
+    budget.require(len(horizontal) + len(synthetic_h) <= MAX_SEGMENTS and len(vertical) + len(synthetic_v) <= MAX_SEGMENTS, LIMIT_SEGMENTS)
+    horizontal, vertical = _prune(horizontal + synthetic_h, vertical + synthetic_v, tol, budget)
 
     rejected: dict[str, int] = {}
     lattices: list[_Lattice] = []
-    for group_h, group_v in _groups(horizontal, vertical, tol):
+    for group_h, group_v in _groups(horizontal, vertical, tol, budget):
         lattice = _lattice(group_h, group_v, tol)
         if len(lattice.rows) < 2 or len(lattice.columns) < 2:
             rejected["fragment"] = rejected.get("fragment", 0) + 1
             continue
         lattices.append(lattice)
-    lattices = _merge_stacked(lattices, tol)
+    budget.require(len(lattices) <= MAX_LINE_GROUPS, LIMIT_TABLES)
+    lattices = _merge_stacked(lattices, tol, budget)
 
     grids: list[RuledTableGrid] = []
     segments: list[RuledSegment] = []
     for lattice in lattices:
-        _trim_open_edges(lattice, tol)
+        budget.require((len(lattice.rows) - 1) * (len(lattice.columns) - 1) <= MAX_CELLS, LIMIT_CELLS)
+        _trim_open_edges(lattice, tol, budget)
         row_count, column_count = len(lattice.rows) - 1, len(lattice.columns) - 1
         if row_count < 1 or column_count < 1:
             reason = "open_border"
+        elif not (_strictly_increasing(lattice.rows) and _strictly_increasing(lattice.columns)):
+            # Only a stacked-grid merge can produce this; such a grid has
+            # empty or inverted cells and is not emitted.
+            reason = "malformed"
         elif row_count == 1 and column_count == 1:
             reason = "single_frame"
         elif row_count == 1:
@@ -581,7 +729,7 @@ def detect_ruled_tables(image: Image.Image) -> RuledTableDetection:
             if heights[len(heights) // 2] < MIN_ROW_FRACTION * work_height or widths[len(widths) // 2] < MIN_COLUMN_FRACTION * work_width:
                 reason = "cells_too_small"
             else:
-                grid = _grid_from_lattice(lattice, tol)
+                grid = _grid_from_lattice(lattice, tol, budget)
                 if len(grid.cells) < 2 or all(cell.column_span == column_count for cell in grid.cells):
                     reason = "single_column"
                 elif all(cell.row_span == row_count for cell in grid.cells):
@@ -589,6 +737,8 @@ def detect_ruled_tables(image: Image.Image) -> RuledTableDetection:
                 else:
                     reason = None
                     grids.append(grid)
+                    budget.require(len(grids) <= MAX_TABLES, LIMIT_TABLES)
+                    budget.require(sum(len(item.cells) for item in grids) <= MAX_CELLS, LIMIT_CELLS)
                     segments.extend(
                         segment
                         for segment in (*lattice.horizontal, *lattice.vertical)
@@ -608,6 +758,7 @@ def detect_ruled_tables(image: Image.Image) -> RuledTableDetection:
         grids=tuple(grids),
         segments=tuple(dict.fromkeys(segments)),
         rejected=tuple(sorted(rejected.items())),
+        limits=tuple(sorted(budget.hits)),
     )
 
 
@@ -654,6 +805,12 @@ def erase_segments(image: Image.Image, detection: RuledTableDetection, *, paddin
 
 
 __all__ = [
+    "DEFAULT_TIME_BUDGET_SECONDS",
+    "MAX_ANALYSIS_PIXELS",
+    "MAX_CELLS",
+    "MAX_LINE_GROUPS",
+    "MAX_SEGMENTS",
+    "MAX_TABLES",
     "RuledCell",
     "RuledSegment",
     "RuledTableDetection",

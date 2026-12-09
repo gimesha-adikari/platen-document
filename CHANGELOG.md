@@ -21,8 +21,29 @@
   `RULED_TABLE_CANDIDATES_LEFT_AS_TEXT:<count>:<page>` carry counts only.
 - `PageResult.ruled_tables`: optional, the detected grids in pixel
   coordinates of the OCR raster (`RuledTableDetection`). It is `None` unless
-  scanned-table recognition found a grid and is omitted from
-  `DocumentResult.to_dict()` when `None`.
+  scanned-table recognition found a grid or hit a work limit, and is omitted
+  from `DocumentResult.to_dict()` when `None`.
+
+### Hardening for untrusted rasters
+
+- `detect_ruled_tables()` never raises: any internal error (including
+  `MemoryError`) returns no grids. The structured step that places OCR words
+  into grids is guarded the same way, so a ruled-table failure never fails a
+  page; the page stays text.
+- Work caps per page: rasters above 12 MP are reduced before analysis (the
+  page pipeline already caps rasters at 10 MP); more than 400 ruling-line
+  bands per orientation, 50,000 raw dark-run bands, 200 line groups,
+  40 tables or 2,500 grid cells, or more than 2 s of wall time, end detection
+  with no grids. `RuledTableDetection.limits` names the caps that were hit.
+- A capped or failed page carries the counts-only warning
+  `RULED_TABLE_DETECTION_LIMITED:<count>:<page>` (`count` is the number of
+  limits hit).
+- Pixel modes: transparent pixels count as white paper (RGBA, LA, palette
+  transparency), and modes without a direct grayscale conversion (LAB) are
+  read through RGB instead of raising.
+- Placing OCR words into cells uses an indexed lookup instead of scanning
+  every cell for every word; grids whose edges a stacked-grid merge left out
+  of order are rejected (`malformed`).
 
 ### Conservative rules
 

@@ -274,7 +274,7 @@ class TesseractAdapter(EngineAdapter):
         if self.table_aware_ocr and raster.geometry.rotation == 0:
             preparation = prepare_table_ocr(raster.image)
             ocr_image, single_block = preparation.image, preparation.single_block
-            ruled_tables = preparation.ruled_tables if preparation.ruled_tables.grids else None
+            ruled_tables = preparation.ruled_tables if preparation.ruled_tables.grids or preparation.ruled_tables.limits else None
         with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as image_file:
             if ocr_image is raster.image:
                 image_file.write(raster.png_bytes)

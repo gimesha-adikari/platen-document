@@ -390,7 +390,7 @@ class TesserocrAdapter(EngineAdapter):
         if self.table_aware_ocr and raster.geometry.rotation == 0:
             preparation = prepare_table_ocr(raster.image)
             ocr_image = preparation.image
-            ruled_tables = preparation.ruled_tables if preparation.ruled_tables.grids else None
+            ruled_tables = preparation.ruled_tables if preparation.ruled_tables.grids or preparation.ruled_tables.limits else None
             if preparation.single_block:
                 psm = _PSM_SINGLE_BLOCK
         if psm in _PSM_WITH_ORIENTATION and not (self._resolution and self._resolution.orientation_present):

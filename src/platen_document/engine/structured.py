@@ -14,6 +14,7 @@ import os
 import re
 import unicodedata
 from abc import ABC, abstractmethod
+from bisect import bisect_right
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
@@ -1191,7 +1192,14 @@ def _ruled_ocr_tables(
     detection = page_result.ruled_tables
     grids = tuple(getattr(detection, "grids", ()) or ())
     geometry = page_result.geometry
-    if not grids or geometry.rotation % 360 or not geometry.pixel_width or not geometry.pixel_height:
+    if (
+        not grids
+        or geometry.rotation % 360
+        or not geometry.pixel_width
+        or not geometry.pixel_height
+        or not geometry.width
+        or not geometry.height
+    ):
         return [], set(), {}
     scale_x = geometry.pixel_width / geometry.width
     scale_y = geometry.pixel_height / geometry.height
@@ -1215,6 +1223,37 @@ def _ruled_ocr_tables(
     if not candidates:
         return [], set(), {}
 
+    # (row, column) -> the cell covering that grid position, for an O(log n)
+    # lookup instead of scanning every cell per token. Cells partition the
+    # grid and their boxes lie on the grid edges, so the indexed cell is the
+    # one the linear scan finds; the scan remains the fallback.
+    cell_index: list[dict[tuple[int, int], Any] | None] = []
+    for grid, _ in candidates:
+        rows, columns = grid.row_edges, grid.column_edges
+        if any(b < a for a, b in zip(rows, rows[1:])) or any(b < a for a, b in zip(columns, columns[1:])):
+            cell_index.append(None)
+            continue
+        positions: dict[tuple[int, int], Any] = {}
+        for cell in grid.cells:
+            for row in range(cell.row, cell.row + cell.row_span):
+                for column in range(cell.column, cell.column + cell.column_span):
+                    positions.setdefault((row, column), cell)
+        cell_index.append(positions)
+
+    def cell_containing(candidate_index: int, grid: Any, grid_x: float, grid_y: float) -> Any:
+        positions = cell_index[candidate_index]
+        if positions is not None:
+            cell = positions.get((bisect_right(grid.row_edges, grid_y) - 1, bisect_right(grid.column_edges, grid_x) - 1))
+            if cell is not None:
+                cx0, cy0, cx1, cy1 = cell.bbox
+                if cx0 <= grid_x < cx1 and cy0 <= grid_y < cy1:
+                    return cell
+        for cell in grid.cells:
+            cx0, cy0, cx1, cy1 = cell.bbox
+            if cx0 <= grid_x < cx1 and cy0 <= grid_y < cy1:
+                return cell
+        return None
+
     rule_distance = RULED_TABLE_RULE_DISTANCE * geometry.pixel_width
     # (candidate index, row, column) -> [(line order, x, line index, token index)]
     placed: dict[tuple[int, int, int], list[tuple[int, float, int, int]]] = {}
@@ -1236,13 +1275,11 @@ def _ruled_ocr_tables(
                     break
                 if not (x0 <= grid_x < x1):
                     break
-                for cell in grid.cells:
-                    cx0, cy0, cx1, cy1 = cell.bbox
-                    if cx0 <= grid_x < cx1 and cy0 <= grid_y < cy1:
-                        placed.setdefault((candidate_index, cell.row, cell.column), []).append(
-                            (line_index, box["x"], line_index, token_index)
-                        )
-                        break
+                cell = cell_containing(candidate_index, grid, grid_x, grid_y)
+                if cell is not None:
+                    placed.setdefault((candidate_index, cell.row, cell.column), []).append(
+                        (line_index, box["x"], line_index, token_index)
+                    )
                 break
 
     tables: list[StructuredElement] = []
@@ -1357,12 +1394,25 @@ def _ocr_structured_elements(
         table, table_line_ids = _simple_ocr_table(lines, page_result, median_height)
     ruled_tables: list[StructuredElement] = []
     if enable_scanned_table_recognition and enable_ruled_tables and page_result.ruled_tables is not None:
-        ruled_tables, ruled_line_ids, reduced_lines = _ruled_ocr_tables(
-            lines,
-            page_result,
-            [table.bbox] if table is not None and table.bbox else [],
-            ruled_table_stats if ruled_table_stats is not None else {},
-        )
+        stats = ruled_table_stats if ruled_table_stats is not None else {}
+        # Work caps or an error in the detector: counts only, never content.
+        limits = getattr(page_result.ruled_tables, "limits", ()) or ()
+        if limits:
+            stats["limited"] = stats.get("limited", 0) + len(limits)
+        attempt: dict[str, int] = {}
+        try:
+            ruled_tables, ruled_line_ids, reduced_lines = _ruled_ocr_tables(
+                lines,
+                page_result,
+                [table.bbox] if table is not None and table.bbox else [],
+                attempt,
+            )
+        except Exception:
+            # A malformed detection must not fail the page: it stays text.
+            ruled_tables, ruled_line_ids, reduced_lines = [], set(), {}
+            attempt = {"limited": 1}
+        for key, value in attempt.items():
+            stats[key] = stats.get(key, 0) + value
         if ruled_tables:
             # Lines inside a table are table text: never headings or paragraphs.
             table_line_ids = table_line_ids | ruled_line_ids
@@ -1959,6 +2009,8 @@ class StructuredDocumentProcessor:
                         warnings.append(f"RULED_TABLES_RECOGNIZED:{ruled_stats['recognized']}:{page_index}")
                     if ruled_stats.get("left_as_text"):
                         warnings.append(f"RULED_TABLE_CANDIDATES_LEFT_AS_TEXT:{ruled_stats['left_as_text']}:{page_index}")
+                    if ruled_stats.get("limited"):
+                        warnings.append(f"RULED_TABLE_DETECTION_LIMITED:{ruled_stats['limited']}:{page_index}")
                     if classification == PageContentClassification.TEXT_NATIVE.value or ocr_page.processing_source is PageProcessingSource.NATIVE_EXTRACTION:
                         elements = native + tables
                         processing_source = "NATIVE_EXTRACTION"

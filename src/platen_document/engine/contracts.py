@@ -205,8 +205,9 @@ class PageResult:
     failure_message: str | None = None
     # Ruled-table grids detected on this page's raster by table-aware OCR
     # (engine.ruled_tables.RuledTableDetection, pixel coordinates of the OCR
-    # raster). None unless scanned-table recognition found a grid; omitted
-    # from to_dict() when None, so existing JSON is unchanged.
+    # raster). None unless scanned-table recognition found a grid or hit a
+    # work limit (RuledTableDetection.limits); omitted from to_dict() when
+    # None, so existing JSON is unchanged.
     ruled_tables: Any = field(default=None, compare=False, repr=False)
 
     @property
